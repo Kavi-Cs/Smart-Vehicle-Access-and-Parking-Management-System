@@ -1,0 +1,12 @@
+====================================================================
+PHASE 5 REALTIME LPR - QUICK LAUNCH COMMANDS
+====================================================================
+
+1. PC Full Consensus Mode (fast-plate-ocr primary + conditional EasyOCR tiebreaker):
+python phase5_realtime_lpr.py --profile pc --source "path/to/video.MOV" --hold-server
+
+2. Raspberry Pi 5 / Edge RTSP Gate Mode (fast-plate-ocr ONNX only, EasyOCR disabled, headless, 2-crop fast consensus):
+python phase5_realtime_lpr.py --profile pi5 --source "rtsp://user:pass@192.168.1.50:554/stream1"
+
+3. PC Mode with Custom Gate Tuning:
+python phase5_realtime_lpr.py --profile pc --early-lock-dwell 1.5 --min-crop-gap 5 --unverified-min-conf 0.62 --mjpeg-fps 12
