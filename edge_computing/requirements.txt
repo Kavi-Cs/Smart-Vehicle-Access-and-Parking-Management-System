@@ -1,0 +1,7 @@
+ultralytics
+opencv-python
+fast-plate-ocr
+easyocr
+numpy
+torch
+torchvision
