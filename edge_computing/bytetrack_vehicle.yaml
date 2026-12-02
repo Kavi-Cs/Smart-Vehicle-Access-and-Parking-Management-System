@@ -1,0 +1,8 @@
+# ByteTrack configuration tuned for full-vehicle tracking on 59.21 FPS 4K footage
+tracker_type: bytetrack
+track_high_thresh: 0.45   # First-stage association threshold for confident vehicle detections
+track_low_thresh: 0.10    # Second-stage recovery threshold during brief occlusions/blur
+new_track_thresh: 0.38    # Recovers motorcycles & 3-wheelers (0.38-0.58 conf) without ghost noise
+track_buffer: 75          # ~1.27s persistence at 59.21 FPS to bridge occlusions/flicker
+match_thresh: 0.85        # IoU cost threshold for robust high-FPS re-association
+fuse_score: True          # Fuse detection confidence with IoU similarity during matching

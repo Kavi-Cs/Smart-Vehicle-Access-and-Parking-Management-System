@@ -1,32 +1,49 @@
-
-import { useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
   ArrowDownLeft,
-  ArrowRight,
   ArrowUpRight,
   Bell,
   Camera,
   CarFront,
   Check,
   CheckCircle2,
-  ChevronDown,
   Clock3,
-  Command,
   Download,
   Eye,
   LayoutDashboard,
-  Menu,
+  Lock,
+  LogIn,
+  LogOut,
+  Maximize2,
+  Minimize2,
+  Plus,
+  Radio,
   Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Unlock,
+  Volume2,
+  VolumeX,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react'
 
+const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') || 'http://localhost:8000'
+const WS_URL =
+  (import.meta.env.VITE_WS_URL as string | undefined) ||
+  `${API_BASE.replace(/^http/, 'ws')}/ws`
+const WHITELIST_STORAGE_KEY = 'smartvehicle_custom_whitelist_v1'
+
 type Direction = 'ENTRY' | 'EXIT' | 'UNKNOWN'
 type AlertStatus = 'Open' | 'Acknowledged' | 'Resolved'
+type PageId = 'Overview' | 'Vehicle Events' | 'Security Alerts' | 'Vehicle History' | 'Analytics' | 'Settings'
 
 type VehicleEvent = {
   id: string
@@ -36,555 +53,1648 @@ type VehicleEvent = {
   device: string
   confidence: number
   direction: Direction
-  registration: 'Registered' | 'Unknown' | 'Pending'
+  registration: 'Registered' | 'Not Registered'
   authorization: 'Authorized' | 'Unauthorized' | 'Unverified'
+  crop_image?: string | null
 }
 
 type SecurityAlert = {
   id: string
   title: string
   description: string
+  plate: string
   time: string
   severity: 'High' | 'Medium' | 'Low'
   status: AlertStatus
 }
 
-const demoEvents: VehicleEvent[] = [
-  { id: 'EVT-1048', plate: 'DEMO-001', time: '10:42:18', camera: 'CAM-01', device: 'RPI-01', confidence: 98.4, direction: 'ENTRY', registration: 'Registered', authorization: 'Authorized' },
-  { id: 'EVT-1047', plate: 'DEMO-002', time: '10:39:52', camera: 'CAM-02', device: 'RPI-02', confidence: 64.2, direction: 'UNKNOWN', registration: 'Unknown', authorization: 'Unverified' },
-  { id: 'EVT-1046', plate: 'DEMO-003', time: '10:35:07', camera: 'CAM-01', device: 'RPI-01', confidence: 96.8, direction: 'EXIT', registration: 'Registered', authorization: 'Authorized' },
-  { id: 'EVT-1045', plate: 'DEMO-004', time: '10:31:44', camera: 'CAM-02', device: 'RPI-02', confidence: 71.5, direction: 'ENTRY', registration: 'Pending', authorization: 'Unverified' },
-  { id: 'EVT-1044', plate: 'DEMO-005', time: '10:28:11', camera: 'CAM-01', device: 'RPI-01', confidence: 99.1, direction: 'EXIT', registration: 'Registered', authorization: 'Authorized' },
-  { id: 'EVT-1043', plate: 'DEMO-006', time: '10:21:36', camera: 'CAM-02', device: 'RPI-02', confidence: 91.7, direction: 'ENTRY', registration: 'Registered', authorization: 'Unauthorized' },
+type WhitelistEntry = {
+  plate: string
+  owner: string
+  role: string
+  addedAt: string
+}
+
+type WsStatus = 'connecting' | 'connected' | 'disconnected'
+
+const DEFAULT_WHITELIST: WhitelistEntry[] = [
+  { plate: 'CAB 6789', owner: 'Eng. Faculty Fleet', role: 'Faculty Staff', addedAt: 'System Default' },
+  { plate: 'WP CAA 1234', owner: 'Admin Directorate', role: 'Administration', addedAt: 'System Default' },
+  { plate: '65 SRI 1234', owner: 'University Pool', role: 'Official Vehicle', addedAt: 'System Default' },
 ]
 
-const initialAlerts: SecurityAlert[] = [
-  { id: 'ALT-208', title: 'Unknown vehicle detected', description: 'DEMO-002 · CAM-02', time: '10:39 AM', severity: 'High', status: 'Open' },
-  { id: 'ALT-207', title: 'Low-confidence plate reading', description: 'DEMO-004 · 71.5% confidence', time: '10:31 AM', severity: 'Medium', status: 'Open' },
-  { id: 'ALT-206', title: 'Direction requires review', description: 'DEMO-002 · Direction uncertain', time: '10:39 AM', severity: 'Medium', status: 'Open' },
-  { id: 'ALT-205', title: 'Authorization mismatch', description: 'DEMO-006 · Verify backend result', time: '10:21 AM', severity: 'High', status: 'Acknowledged' },
+const navigation: { label: PageId; shortLabel: string; icon: typeof LayoutDashboard }[] = [
+  { label: 'Overview', shortLabel: 'Live Console', icon: LayoutDashboard },
+  { label: 'Vehicle Events', shortLabel: 'Event Log', icon: CarFront },
+  { label: 'Security Alerts', shortLabel: 'Alerts', icon: ShieldAlert },
+  { label: 'Vehicle History', shortLabel: 'Plate Search', icon: Clock3 },
+  { label: 'Analytics', shortLabel: 'Analytics', icon: Activity },
+  { label: 'Settings', shortLabel: 'Whitelist', icon: Settings },
 ]
 
-const navigation = [
-  { label: 'Overview', icon: LayoutDashboard },
-  { label: 'Vehicle Events', icon: CarFront },
-  { label: 'Security Alerts', icon: ShieldAlert },
-  { label: 'Vehicle History', icon: Clock3 },
-  { label: 'Analytics', icon: Activity },
-]
+let sharedAudioCtx: AudioContext | null = null
 
-function StatusBadge({ children, tone = 'neutral' }: { children: React.ReactNode; tone?: 'neutral' | 'green' | 'red' | 'amber' | 'blue' }) {
-  const styles = {
-    neutral: 'bg-slate-800 text-slate-300 ring-slate-700',
-    green: 'bg-emerald-400/10 text-emerald-300 ring-emerald-400/20',
-    red: 'bg-rose-400/10 text-rose-300 ring-rose-400/20',
-    amber: 'bg-amber-400/10 text-amber-200 ring-amber-400/20',
-    blue: 'bg-sky-400/10 text-sky-300 ring-sky-400/20',
+function normalizePlate(plate: string): string {
+  return plate.replace(/[\s\-]/g, '').toUpperCase()
+}
+
+function csvEscape(value: string | number): string {
+  const str = String(value ?? '')
+  return `"${str.replace(/"/g, '""')}"`
+}
+
+function playAlertChime() {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new AudioCtx()
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {})
+    }
+    const ctx = sharedAudioCtx
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(880, ctx.currentTime)
+    osc.frequency.exponentialRampToValueAtTime(587.33, ctx.currentTime + 0.18)
+    gain.gain.setValueAtTime(0.08, ctx.currentTime)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22)
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.start()
+    osc.stop(ctx.currentTime + 0.23)
+  } catch {
+    // Ignore autoplay restriction
   }
+}
 
+function StatusPill({
+  children,
+  tone = 'neutral',
+  pulse = false,
+}: {
+  children: React.ReactNode
+  tone?: 'neutral' | 'green' | 'red' | 'amber' | 'cyan'
+  pulse?: boolean
+}) {
+  const styles = {
+    neutral: 'bg-slate-800 text-slate-200 border-slate-600/70',
+    green: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40 shadow-[0_0_16px_-2px_rgba(16,185,129,0.45)]',
+    red: 'bg-rose-500/20 text-rose-200 border-rose-400/50 shadow-[0_0_16px_-2px_rgba(244,63,94,0.5)]',
+    amber: 'bg-amber-500/15 text-amber-200 border-amber-400/40',
+    cyan: 'bg-cyan-500/15 text-cyan-200 border-cyan-400/40 shadow-[0_0_16px_-2px_rgba(34,211,238,0.4)]',
+  }
+  const dotColors = {
+    neutral: 'bg-slate-300',
+    green: 'bg-emerald-400',
+    red: 'bg-rose-400',
+    amber: 'bg-amber-400',
+    cyan: 'bg-cyan-400',
+  }
   return (
-    <span className={`inline-flex items-center rounded-md px-2 py-1 text-[10px] font-semibold tracking-wide ring-1 ring-inset ${styles[tone]}`}>
+    <span className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-bold uppercase tracking-wider ${styles[tone]}`}>
+      {pulse && (
+        <span className="relative flex h-2 w-2">
+          <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-80 ${dotColors[tone]}`} />
+          <span className={`relative inline-flex h-2 w-2 rounded-full ${dotColors[tone]}`} />
+        </span>
+      )}
       {children}
     </span>
   )
 }
 
-function MetricCard({
-  label,
-  value,
-  note,
-  icon: Icon,
-  color,
-  trend,
-}: {
-  label: string
-  value: string
-  note: string
-  icon: typeof CarFront
-  color: string
-  trend?: string
-}) {
+/** High-Visibility Sri Lankan Embossed License Plate */
+function SriLankanPlate({ plate, size = 'md' }: { plate: string; size?: 'sm' | 'md' | 'lg' }) {
+  const clean = (plate || 'UNKNOWN').toUpperCase()
+  const isVintage = clean.includes('SRI')
+
+  const sizing = {
+    sm: 'px-2.5 py-1 text-sm rounded-md',
+    md: 'px-3.5 py-1.5 text-lg rounded-lg',
+    lg: 'px-5 py-2 text-2xl rounded-xl',
+  }[size]
+
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 transition hover:border-slate-700">
-      <div className="flex items-start justify-between">
-        <span className="text-sm text-slate-400">{label}</span>
-        <span className={`flex h-10 w-10 items-center justify-center rounded-xl ${color}`}>
-          <Icon size={19} />
-        </span>
-      </div>
-      <div className="mt-4 flex items-baseline gap-2">
-        <span className="text-3xl font-semibold tracking-tight text-white">{value}</span>
-        {trend && <span className="text-xs font-medium text-emerald-300">{trend}</span>}
-      </div>
-      <p className="mt-2 text-xs text-slate-500">{note}</p>
+    <div
+      className={`inline-flex items-center gap-2 border-2 border-slate-300 bg-gradient-to-b from-white via-slate-50 to-slate-200 font-mono font-black tracking-wider text-slate-950 shadow-[0_4px_14px_rgba(0,0,0,0.55),inset_0_1px_0_#ffffff] ${sizing}`}
+    >
+      <span className="flex flex-col items-center justify-center border-r-2 border-slate-300 pr-2 text-[9px] font-black leading-none text-slate-700">
+        <span>LK</span>
+        <span className={`mt-1 h-1.5 w-3 rounded-[1px] ${isVintage ? 'bg-amber-500' : 'bg-cyan-600'}`} />
+      </span>
+      <span className="tracking-[0.08em]">{clean}</span>
     </div>
   )
 }
 
+function PlateThumbnail({ src, alt, size = 'md' }: { src?: string | null; alt: string; size?: 'sm' | 'md' | 'lg' }) {
+  const dims =
+    size === 'sm'
+      ? 'h-12 w-20'
+      : size === 'lg'
+        ? 'h-32 w-56'
+        : 'h-16 w-28'
+
+  if (!src) {
+    return (
+      <div className={`flex ${dims} shrink-0 items-center justify-center rounded-xl border border-white/15 bg-slate-950 text-slate-500`}>
+        <CarFront size={size === 'lg' ? 36 : 22} />
+      </div>
+    )
+  }
+  return (
+    <div className={`group relative ${dims} shrink-0 overflow-hidden rounded-xl border border-white/20 bg-black shadow-md`}>
+      <img src={src} alt={alt} className="h-full w-full object-cover transition duration-300 group-hover:scale-105" />
+    </div>
+  )
+}
+
+/** High-Impact Luminous KPI Card */
+function HeroMetricCard({
+  label,
+  value,
+  sublabel,
+  icon: Icon,
+  theme,
+}: {
+  label: string
+  value: string
+  sublabel: string
+  icon: typeof CarFront
+  theme: 'cyan' | 'emerald' | 'sky' | 'rose'
+}) {
+  const styles = {
+    cyan: {
+      card: 'border-cyan-400/30 bg-gradient-to-br from-cyan-500/15 via-[#0B1222] to-[#080D19] shadow-[0_10px_30px_-10px_rgba(34,211,238,0.25)]',
+      icon: 'bg-cyan-400/20 text-cyan-300 border-cyan-400/40',
+      number: 'text-white drop-shadow-[0_0_18px_rgba(34,211,238,0.35)]',
+      accentLine: 'from-cyan-400 to-transparent',
+    },
+    emerald: {
+      card: 'border-emerald-400/30 bg-gradient-to-br from-emerald-500/15 via-[#0B1222] to-[#080D19] shadow-[0_10px_30px_-10px_rgba(16,185,129,0.25)]',
+      icon: 'bg-emerald-400/20 text-emerald-300 border-emerald-400/40',
+      number: 'text-emerald-200 drop-shadow-[0_0_18px_rgba(16,185,129,0.35)]',
+      accentLine: 'from-emerald-400 to-transparent',
+    },
+    sky: {
+      card: 'border-sky-400/30 bg-gradient-to-br from-sky-500/15 via-[#0B1222] to-[#080D19] shadow-[0_10px_30px_-10px_rgba(56,189,248,0.25)]',
+      icon: 'bg-sky-400/20 text-sky-300 border-sky-400/40',
+      number: 'text-sky-200 drop-shadow-[0_0_18px_rgba(56,189,248,0.35)]',
+      accentLine: 'from-sky-400 to-transparent',
+    },
+    rose: {
+      card: 'border-rose-400/35 bg-gradient-to-br from-rose-500/20 via-[#0B1222] to-[#080D19] shadow-[0_10px_30px_-10px_rgba(244,63,94,0.3)]',
+      icon: 'bg-rose-500/20 text-rose-300 border-rose-400/40',
+      number: 'text-rose-200 drop-shadow-[0_0_18px_rgba(244,63,94,0.4)]',
+      accentLine: 'from-rose-400 to-transparent',
+    },
+  }[theme]
+
+  return (
+    <div className={`relative overflow-hidden rounded-2xl border p-5 transition-transform duration-200 hover:-translate-y-0.5 ${styles.card}`}>
+      <div className={`absolute inset-x-0 top-0 h-[3px] bg-gradient-to-r ${styles.accentLine}`} />
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <p className="text-xs font-extrabold uppercase tracking-wider text-slate-300">{label}</p>
+          <div className={`mt-2 font-mono text-4xl font-black tracking-tight sm:text-5xl ${styles.number}`}>
+            {value}
+          </div>
+          <p className="mt-2 text-xs font-medium text-slate-300/80">{sublabel}</p>
+        </div>
+        <div className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${styles.icon}`}>
+          <Icon size={24} strokeWidth={2.2} />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function CaptureRowCard({
+  event,
+  onSelect,
+}: {
+  event: VehicleEvent
+  onSelect: (ev: VehicleEvent) => void
+}) {
+  const isReg = event.registration === 'Registered'
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(event)}
+      className="capture-card-enter group flex w-full items-center gap-4 border-b border-white/[0.08] px-4 py-3.5 text-left transition hover:bg-white/[0.06] last:border-b-0"
+    >
+      <PlateThumbnail src={event.crop_image} alt={event.plate} size="md" />
+      <div className="min-w-0 flex-1">
+        <SriLankanPlate plate={event.plate} size="md" />
+        <div className="mt-2 flex flex-wrap items-center gap-2.5 text-xs font-semibold text-slate-300">
+          <span className="inline-flex items-center gap-1 font-mono text-white">
+            <Clock3 size={13} className="text-cyan-400" /> {event.time}
+          </span>
+          <span className="text-slate-600">•</span>
+          <span>{event.camera}</span>
+          <span className="text-slate-600">•</span>
+          <span className={`font-mono ${event.confidence >= 70 ? 'text-emerald-300' : 'text-amber-300'}`}>
+            {event.confidence.toFixed(0)}% conf
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-col items-end gap-2">
+        <StatusPill tone={isReg ? 'green' : 'red'}>{isReg ? 'Authorized' : 'Alert'}</StatusPill>
+        <span className="text-xs font-semibold text-cyan-300 opacity-0 transition group-hover:opacity-100">
+          Inspect →
+        </span>
+      </div>
+    </button>
+  )
+}
+
+function useLiveVehicleFeed(soundEnabled: boolean, whitelistSet: Set<string>) {
+  const [events, setEvents] = useState<VehicleEvent[]>([])
+  const [alerts, setAlerts] = useState<SecurityAlert[]>([])
+  const [wsStatus, setWsStatus] = useState<WsStatus>('connecting')
+  const [streamKey, setStreamKey] = useState(0)
+  const wsRef = useRef<WebSocket | null>(null)
+  const reconnectTimeoutRef = useRef<number | null>(null)
+  const alertCounterRef = useRef(300)
+  const seenIdsRef = useRef<Set<string>>(new Set())
+  const soundRef = useRef(soundEnabled)
+  const whitelistRef = useRef(whitelistSet)
+
+  soundRef.current = soundEnabled
+  whitelistRef.current = whitelistSet
+
+  useEffect(() => {
+    let cancelled = false
+
+    function buildAlert(payload: VehicleEvent): SecurityAlert {
+      alertCounterRef.current += 1
+      return {
+        id: `ALT-${alertCounterRef.current}`,
+        title: 'Unregistered vehicle detected',
+        description: `${payload.plate} · ${payload.camera} · ${payload.direction}`,
+        plate: payload.plate,
+        time: payload.time,
+        severity: 'High',
+        status: 'Open',
+      }
+    }
+
+    function ingestEvent(payload: VehicleEvent) {
+      if (!payload?.id || seenIdsRef.current.has(payload.id)) return
+      seenIdsRef.current.add(payload.id)
+
+      setEvents((current) => [payload, ...current].slice(0, 500))
+
+      const isWhitelisted = whitelistRef.current.has(normalizePlate(payload.plate))
+      if (payload.registration === 'Not Registered' && !isWhitelisted) {
+        if (soundRef.current) playAlertChime()
+        const newAlert = buildAlert(payload)
+        setAlerts((current) => [newAlert, ...current].slice(0, 120))
+      }
+    }
+
+    async function loadHistory() {
+      try {
+        const res = await fetch(`${API_BASE}/api/events`)
+        if (!res.ok) return
+        const data: VehicleEvent[] | { events?: VehicleEvent[] } = await res.json()
+        const history: VehicleEvent[] = Array.isArray(data) ? data : data.events ?? []
+        if (cancelled) return
+
+        const uniqueHistory: VehicleEvent[] = []
+        const seededAlerts: SecurityAlert[] = []
+
+        for (const ev of history) {
+          if (!ev?.id || seenIdsRef.current.has(ev.id)) continue
+          seenIdsRef.current.add(ev.id)
+          uniqueHistory.push(ev)
+
+          const isWhitelisted = whitelistRef.current.has(normalizePlate(ev.plate))
+          if (ev.registration === 'Not Registered' && !isWhitelisted && seededAlerts.length < 120) {
+            seededAlerts.push(buildAlert(ev))
+          }
+        }
+
+        setEvents(uniqueHistory.slice(0, 500))
+        if (seededAlerts.length > 0) {
+          setAlerts(seededAlerts)
+        }
+      } catch (err) {
+        console.error('Failed to load event history', err)
+      }
+    }
+
+    function connect() {
+      if (cancelled) return
+      setWsStatus('connecting')
+
+      const socket = new WebSocket(WS_URL)
+      wsRef.current = socket
+
+      socket.onopen = () => {
+        if (!cancelled) {
+          setWsStatus('connected')
+          setStreamKey((k) => k + 1)
+        }
+      }
+
+      socket.onmessage = (messageEvent) => {
+        if (cancelled) return
+        try {
+          const payload: VehicleEvent = JSON.parse(messageEvent.data)
+          ingestEvent(payload)
+        } catch (err) {
+          console.error('Failed to parse WebSocket message', err)
+        }
+      }
+
+      socket.onclose = () => {
+        if (cancelled) return
+        setWsStatus('disconnected')
+        reconnectTimeoutRef.current = window.setTimeout(connect, 2000)
+      }
+
+      socket.onerror = () => {
+        socket.close()
+      }
+    }
+
+    loadHistory().then(connect)
+
+    return () => {
+      cancelled = true
+      if (reconnectTimeoutRef.current) window.clearTimeout(reconnectTimeoutRef.current)
+      wsRef.current?.close()
+    }
+  }, [])
+
+  return { events, setAlerts, alerts, wsStatus, streamKey, bumpStream: () => setStreamKey((k) => k + 1) }
+}
+
 export default function App() {
-  const [activePage, setActivePage] = useState('Overview')
+  const [activePage, setActivePage] = useState<PageId>('Overview')
   const [search, setSearch] = useState('')
   const [directionFilter, setDirectionFilter] = useState('All directions')
+  const [streamTab, setStreamTab] = useState<'SPLIT' | 'ALL' | 'ALERTS'>('SPLIT')
   const [alertFilter, setAlertFilter] = useState('All alerts')
-  const [alerts, setAlerts] = useState(initialAlerts)
   const [selectedAlert, setSelectedAlert] = useState<SecurityAlert | null>(null)
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [inspectedEvent, setInspectedEvent] = useState<VehicleEvent | null>(null)
   const [toast, setToast] = useState('')
+  const [selectedCamera, setSelectedCamera] = useState('CAM-01')
+  const [hudOverlay, setHudOverlay] = useState(true)
+  const [feedFullscreen, setFeedFullscreen] = useState(false)
+  const [videoError, setVideoError] = useState(false)
+  const [soundEnabled, setSoundEnabled] = useState(true)
+  const [gateState, setGateState] = useState<'AUTO' | 'ENTRY_OPEN' | 'EXIT_OPEN' | 'LOCKDOWN'>('AUTO')
+  const [clock, setClock] = useState(() => new Date())
 
-  const filteredEvents = useMemo(() => demoEvents.filter((event) => {
-    const matchesSearch = `${event.plate} ${event.id} ${event.camera} ${event.device}`.toLowerCase().includes(search.toLowerCase())
-    const matchesDirection = directionFilter === 'All directions' || event.direction === directionFilter
-    return matchesSearch && matchesDirection
-  }), [search, directionFilter])
+  const toastTimerRef = useRef<number | null>(null)
 
-  const filteredAlerts = alerts.filter((alert) => {
-    const matchesSearch = `${alert.title} ${alert.description} ${alert.id}`.toLowerCase().includes(search.toLowerCase())
-    const matchesStatus = alertFilter === 'All alerts' || alert.status === alertFilter
-    return matchesSearch && matchesStatus
+  const [whitelist, setWhitelist] = useState<WhitelistEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem(WHITELIST_STORAGE_KEY)
+      return saved ? JSON.parse(saved) : DEFAULT_WHITELIST
+    } catch {
+      return DEFAULT_WHITELIST
+    }
   })
+  const [newPlateInput, setNewPlateInput] = useState('')
+  const [newOwnerInput, setNewOwnerInput] = useState('')
+  const [newRoleInput, setNewRoleInput] = useState('Faculty Staff')
 
-  const openAlerts = alerts.filter((alert) => alert.status === 'Open').length
+  const whitelistSet = useMemo(() => new Set(whitelist.map((w) => normalizePlate(w.plate))), [whitelist])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WHITELIST_STORAGE_KEY, JSON.stringify(whitelist))
+    } catch {
+      // ignore storage errors
+    }
+  }, [whitelist])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(new Date()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (selectedAlert) setSelectedAlert(null)
+      else if (inspectedEvent) setInspectedEvent(null)
+      else if (feedFullscreen) setFeedFullscreen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [selectedAlert, inspectedEvent, feedFullscreen])
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
+    }
+  }, [])
+
+  const { events: rawEvents, alerts, setAlerts, wsStatus, streamKey, bumpStream } = useLiveVehicleFeed(
+    soundEnabled,
+    whitelistSet
+  )
+
+  useEffect(() => {
+    if (wsStatus === 'connected') setVideoError(false)
+  }, [wsStatus, streamKey])
+
+  const events = useMemo(() => {
+    return rawEvents.map((ev) => {
+      if (whitelistSet.has(normalizePlate(ev.plate))) {
+        return { ...ev, registration: 'Registered' as const, authorization: 'Authorized' as const }
+      }
+      return ev
+    })
+  }, [rawEvents, whitelistSet])
+
+  const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
+    setToast(msg)
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 3200)
+  }, [])
+
+  function addPlateToWhitelist(plate: string, owner = 'Authorized Campus Vehicle', role = 'Verified Pass') {
+    const formatted = plate.trim().toUpperCase()
+    if (!formatted) return
+    if (whitelistSet.has(normalizePlate(formatted))) {
+      showToast(`${formatted} is already authorized.`)
+      return
+    }
+    setWhitelist((prev) => [
+      {
+        plate: formatted,
+        owner: owner.trim() || 'Authorized Campus Vehicle',
+        role: role.trim() || 'Verified Pass',
+        addedAt: new Date().toLocaleTimeString(),
+      },
+      ...prev,
+    ])
+    showToast(`Authorized ${formatted} and synced to campus whitelist.`)
+  }
+
+  function removePlateFromWhitelist(plate: string) {
+    setWhitelist((prev) => prev.filter((item) => normalizePlate(item.plate) !== normalizePlate(plate)))
+    showToast(`Removed ${plate} from whitelist.`)
+  }
+
+  const latestEvent = events[0] ?? null
+  const inEvents = useMemo(() => events.filter((e) => e.direction === 'ENTRY'), [events])
+  const outEvents = useMemo(() => events.filter((e) => e.direction === 'EXIT'), [events])
+  const alertEvents = useMemo(() => events.filter((e) => e.registration === 'Not Registered'), [events])
+
+  const metrics = useMemo(() => {
+    const inside = Math.max(inEvents.length - outEvents.length, 0)
+    const unresolved = alerts.filter((a) => a.status === 'Open' && !whitelistSet.has(normalizePlate(a.plate))).length
+    return { entries: inEvents.length, exits: outEvents.length, inside, unresolved }
+  }, [inEvents, outEvents, alerts, whitelistSet])
+
+  const filteredEvents = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    return events.filter((event) => {
+      const matchesSearch =
+        !query ||
+        `${event.plate} ${event.id} ${event.camera} ${event.device}`.toLowerCase().includes(query)
+      const matchesDirection = directionFilter === 'All directions' || event.direction === directionFilter
+      return matchesSearch && matchesDirection
+    })
+  }, [events, search, directionFilter])
+
+  const filteredAlerts = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    return alerts.filter((alert) => {
+      const matchesSearch =
+        !query ||
+        `${alert.title} ${alert.description} ${alert.plate} ${alert.id}`.toLowerCase().includes(query)
+      const matchesStatus = alertFilter === 'All alerts' || alert.status === alertFilter
+      return matchesSearch && matchesStatus
+    })
+  }, [alerts, search, alertFilter])
 
   function updateAlert(id: string, status: AlertStatus) {
-    setAlerts((current) => current.map((alert) => alert.id === id ? { ...alert, status } : alert))
+    setAlerts((current) => current.map((alert) => (alert.id === id ? { ...alert, status } : alert)))
     setSelectedAlert(null)
-    setToast(`Alert ${id} marked ${status.toLowerCase()}. Demo only.`)
-    window.setTimeout(() => setToast(''), 3000)
+    showToast(`Alert ${id} marked ${status.toLowerCase()}.`)
   }
 
   function exportEvents() {
-    const header = 'Event ID,Plate,Time,Camera,Device,Confidence,Direction,Registration,Authorization'
+    const header = 'Event ID,Plate,Time,Camera,Device,Direction,Registration Status,Authorization,Confidence'
     const rows = filteredEvents.map((event) =>
-      [event.id, event.plate, event.time, event.camera, event.device, event.confidence, event.direction, event.registration, event.authorization].join(',')
+      [
+        event.id,
+        event.plate,
+        event.time,
+        event.camera,
+        event.device,
+        event.direction,
+        event.registration,
+        event.authorization,
+        event.confidence.toFixed(1),
+      ]
+        .map(csvEscape)
+        .join(',')
     )
     const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = 'smartvehicle-demo-events.csv'
+    link.download = `smartvehicle-events-${new Date().toISOString().slice(0, 10)}.csv`
     link.click()
     URL.revokeObjectURL(url)
+    showToast(`Exported ${filteredEvents.length} events to CSV.`)
   }
 
-  const pageTitle = activePage === 'Overview' ? 'Security Overview' : activePage
+  function triggerGateAction(mode: 'AUTO' | 'ENTRY_OPEN' | 'EXIT_OPEN' | 'LOCKDOWN', label: string) {
+    setGateState(mode)
+    showToast(`Gate Hardware: ${label}`)
+  }
+
+  const liveTone = wsStatus === 'connected' ? 'green' : wsStatus === 'connecting' ? 'amber' : 'red'
+  const liveLabel = wsStatus === 'connected' ? 'AI ONLINE' : wsStatus === 'connecting' ? 'CONNECTING' : 'OFFLINE'
 
   return (
-    <div className="min-h-screen bg-[#080d18] text-slate-100">
-      <div className="flex min-h-screen">
-        {mobileMenuOpen && (
-          <button
-            aria-label="Close navigation"
-            className="fixed inset-0 z-40 bg-black/60 lg:hidden"
-            onClick={() => setMobileMenuOpen(false)}
-          />
-        )}
+    <div className="tactical-grid min-h-screen bg-[#03060E] text-white selection:bg-cyan-400 selection:text-slate-950">
+      {/* Top Ambient Spotlight */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 h-80 bg-[radial-gradient(ellipse_75%_55%_at_50%_-15%,rgba(34,211,238,0.16),transparent)]" />
 
-        <aside className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-slate-800 bg-[#0b1120] transition-transform lg:static lg:translate-x-0 ${mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}`}>
-          <div className="flex h-[76px] items-center gap-3 border-b border-slate-800 px-6">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-cyan-400 text-slate-950">
-              <ShieldCheck size={23} />
+      {/* ==================== TOP GLASS COMMAND NAVIGATION BAR ==================== */}
+      <header className="sticky top-0 z-40 border-b border-white/15 bg-[#060A15]/90 backdrop-blur-2xl">
+        <div className="mx-auto flex max-w-[1920px] flex-wrap items-center justify-between gap-4 px-5 py-3.5 lg:px-8">
+          {/* Brand Identity */}
+          <div className="flex items-center gap-3.5">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-cyan-400 via-sky-400 to-emerald-400 text-slate-950 shadow-[0_0_24px_rgba(34,211,238,0.5)]">
+              <ShieldCheck size={25} strokeWidth={2.5} />
             </div>
             <div>
-              <div className="text-[15px] font-bold tracking-wide text-white">SmartVehicle</div>
-              <div className="mt-0.5 text-[10px] font-semibold uppercase tracking-[0.19em] text-slate-500">Security Operations</div>
-            </div>
-            <button className="ml-auto text-slate-500 lg:hidden" onClick={() => setMobileMenuOpen(false)} aria-label="Close menu">
-              <X size={18} />
-            </button>
-          </div>
-
-          <div className="px-4 pt-7">
-            <p className="mb-3 px-3 text-[10px] font-semibold uppercase tracking-[0.18em] text-slate-600">Workspace</p>
-            <nav className="space-y-1">
-              {navigation.map(({ label, icon: Icon }) => {
-                const active = activePage === label
-                return (
-                  <button
-                    key={label}
-                    onClick={() => { setActivePage(label); setMobileMenuOpen(false); setSearch('') }}
-                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm transition ${active ? 'bg-cyan-400/10 font-semibold text-cyan-300 ring-1 ring-inset ring-cyan-400/15' : 'text-slate-400 hover:bg-slate-800/70 hover:text-white'}`}
-                  >
-                    <Icon size={18} />
-                    <span>{label}</span>
-                    {label === 'Security Alerts' && openAlerts > 0 && (
-                      <span className="ml-auto rounded-md bg-rose-400/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">{openAlerts}</span>
-                    )}
-                  </button>
-                )
-              })}
-            </nav>
-          </div>
-
-          <div className="mt-8 px-4">
-            <p className="mb-3 px-3 text-[10px] font-semibold uppercase tracking-[0.18em] text-slate-600">System</p>
-            <button onClick={() => { setToast('System settings will be connected in a future phase.'); window.setTimeout(() => setToast(''), 3000) }} className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-slate-400 hover:bg-slate-800/70 hover:text-white">
-              <Settings size={18} /> Settings
-            </button>
-          </div>
-
-          <div className="mt-auto p-4">
-            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
               <div className="flex items-center gap-2">
-                <span className="relative flex h-2 w-2">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-40" />
-                  <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-400" />
+                <span className="text-lg font-black tracking-tight text-white">SmartVehicle</span>
+                <span className="rounded-md bg-cyan-400 px-2 py-0.5 text-[11px] font-black tracking-wider text-slate-950">
+                  VISION PRO
                 </span>
-                <span className="text-xs font-semibold text-slate-300">Prototype environment</span>
               </div>
-              <p className="mt-2 text-[11px] leading-5 text-slate-500">Showing fictional records. No live camera or backend connection.</p>
-            </div>
-            <div className="mt-4 flex items-center gap-3 px-2">
-              <div className="flex h-9 w-9 items-center justify-center rounded-full bg-slate-800 text-xs font-bold text-cyan-300">SO</div>
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-xs font-semibold text-slate-200">Security Operator</div>
-                <div className="mt-0.5 text-[10px] text-slate-500">Demo account</div>
-              </div>
-              <ChevronDown size={15} className="text-slate-500" />
+              <p className="text-xs font-medium text-slate-300">University Autonomous Gate &amp; ANPR System</p>
             </div>
           </div>
-        </aside>
 
-        <main className="min-w-0 flex-1">
-          <header className="sticky top-0 z-30 flex h-[76px] items-center justify-between border-b border-slate-800 bg-[#080d18]/95 px-4 backdrop-blur-xl sm:px-7 lg:px-9">
-            <div className="flex items-center gap-3">
-              <button className="text-slate-400 lg:hidden" onClick={() => setMobileMenuOpen(true)} aria-label="Open menu">
-                <Menu size={21} />
-              </button>
-              <div>
-                <div className="flex items-center gap-2 text-xs text-slate-500">
-                  <span>SmartVehicle</span><span>/</span><span className="text-slate-300">{activePage}</span>
-                </div>
-                <h1 className="mt-1 text-lg font-semibold tracking-tight text-white">{pageTitle}</h1>
-              </div>
+          {/* Segmented Pill Navigation */}
+          <nav className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-white/15 bg-slate-950/90 p-1.5 shadow-inner">
+            {navigation.map(({ label, shortLabel, icon: Icon }) => {
+              const active = activePage === label
+              return (
+                <button
+                  key={label}
+                  onClick={() => {
+                    setActivePage(label)
+                    setSearch('')
+                  }}
+                  className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-bold transition-all ${
+                    active
+                      ? 'bg-gradient-to-r from-cyan-400 to-emerald-400 text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.45)]'
+                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  <Icon size={17} strokeWidth={2.3} />
+                  <span>{shortLabel}</span>
+                  {label === 'Security Alerts' && metrics.unresolved > 0 && (
+                    <span
+                      className={`ml-0.5 rounded-full px-2 py-0.5 font-mono text-xs font-black ${
+                        active ? 'bg-slate-950 text-white' : 'bg-rose-500 text-white'
+                      }`}
+                    >
+                      {metrics.unresolved}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </nav>
+
+          {/* Right Live Telemetry Controls */}
+          <div className="flex items-center gap-3">
+            <div className="hidden items-center gap-2.5 rounded-xl border border-white/15 bg-slate-900/90 px-3.5 py-2 sm:flex">
+              <Radio size={15} className="animate-pulse text-cyan-400" />
+              <span className="font-mono text-sm font-extrabold tracking-wider text-white">
+                {clock.toLocaleTimeString([], { hour12: false })}
+              </span>
             </div>
-            <div className="flex items-center gap-3">
-              <div className="hidden items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs text-slate-500 sm:flex">
-                <Clock3 size={14} />
-                <span>Demo session</span>
+
+            <button
+              onClick={() => {
+                setSoundEnabled((s) => {
+                  const next = !s
+                  showToast(next ? 'Security alert audio enabled.' : 'Security alert audio muted.')
+                  return next
+                })
+              }}
+              title={soundEnabled ? 'Mute alert sound' : 'Enable alert sound'}
+              className={`flex h-10 w-10 items-center justify-center rounded-xl border transition ${
+                soundEnabled
+                  ? 'border-cyan-400/40 bg-cyan-400/15 text-cyan-300 hover:bg-cyan-400/25'
+                  : 'border-white/15 bg-slate-900 text-slate-400 hover:text-white'
+              }`}
+            >
+              {soundEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}
+            </button>
+
+            <button
+              onClick={() => setActivePage('Security Alerts')}
+              aria-label="Security Alerts"
+              className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-white/15 bg-slate-900 text-slate-200 hover:border-white/30 hover:text-white"
+            >
+              <Bell size={18} />
+              {metrics.unresolved > 0 && (
+                <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[11px] font-black text-white shadow-[0_0_12px_rgba(244,63,94,0.9)]">
+                  {metrics.unresolved}
+                </span>
+              )}
+            </button>
+
+            <StatusPill tone={liveTone} pulse={wsStatus === 'connected'}>
+              {liveLabel}
+            </StatusPill>
+          </div>
+        </div>
+      </header>
+
+      {/* ==================== MAIN WORKSPACE ==================== */}
+      <main className="mx-auto max-w-[1920px] space-y-6 p-5 lg:px-8 lg:py-6">
+        {/* ==================== OVERVIEW PAGE ==================== */}
+        {activePage === 'Overview' && (
+          <div className="grid gap-6 xl:grid-cols-[1fr_500px]">
+            {/* LEFT HERO COLUMN: 4 LUMINOUS KPI CARDS + OPTICAL CAMERA STAGE */}
+            <div className="space-y-6">
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <HeroMetricCard
+                  label="Vehicles Inside"
+                  value={String(metrics.inside)}
+                  sublabel="Active campus occupancy"
+                  icon={CarFront}
+                  theme="cyan"
+                />
+                <HeroMetricCard
+                  label="Entries Today"
+                  value={String(metrics.entries)}
+                  sublabel="Inbound gate crossings"
+                  icon={ArrowDownLeft}
+                  theme="emerald"
+                />
+                <HeroMetricCard
+                  label="Exits Today"
+                  value={String(metrics.exits)}
+                  sublabel="Outbound gate crossings"
+                  icon={ArrowUpRight}
+                  theme="sky"
+                />
+                <HeroMetricCard
+                  label="Open Alerts"
+                  value={String(metrics.unresolved)}
+                  sublabel="Unregistered plates"
+                  icon={ShieldAlert}
+                  theme="rose"
+                />
               </div>
-              <button
-                aria-label="View security alerts"
-                onClick={() => setActivePage('Security Alerts')}
-                className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-slate-800 text-slate-400 hover:bg-slate-800 hover:text-white"
+
+              {/* OPTICAL CAMERA STAGE */}
+              <section
+                className={`overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C] shadow-[0_20px_50px_rgba(0,0,0,0.65)] ${
+                  feedFullscreen ? 'fixed inset-4 z-50 flex flex-col bg-[#03060E]' : ''
+                }`}
               >
-                <Bell size={17} />
-                {openAlerts > 0 && <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-rose-400" />}
-              </button>
-              <div className="hidden h-8 w-px bg-slate-800 sm:block" />
-              <div className="hidden text-right sm:block">
-                <div className="text-xs font-medium text-slate-200">Security Team</div>
-                <div className="mt-0.5 text-[10px] text-slate-500">University Gate</div>
-              </div>
-            </div>
-          </header>
+                {/* Camera Header */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 bg-slate-950/90 px-5 py-4">
+                  <div className="flex items-center gap-3.5">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/40 bg-cyan-400/15 text-cyan-300">
+                      <Camera size={20} />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2.5">
+                        <h2 className="text-base font-extrabold text-white">Live Optical ANPR Feed</h2>
+                        <span className="rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-xs font-bold text-emerald-300">
+                          YOLO11n + EasyOCR
+                        </span>
+                      </div>
+                      <p className="text-xs font-medium text-slate-300">
+                        Real-time bounding box tracking &amp; multi-frame license plate resolution
+                      </p>
+                    </div>
+                  </div>
 
-          <div className="mx-auto max-w-[1600px] space-y-7 p-4 sm:p-7 lg:p-9">
-            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
-                  <p className="text-[11px] font-semibold uppercase tracking-[0.17em] text-cyan-300">Gate monitoring workspace</p>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <select
+                      value={selectedCamera}
+                      onChange={(e) => setSelectedCamera(e.target.value)}
+                      className="rounded-xl border border-white/20 bg-slate-900 px-3.5 py-2 text-xs font-bold text-white outline-none focus:border-cyan-400"
+                    >
+                      <option value="CAM-01">CAM-01 · Main Gate (Dual-Lane)</option>
+                      <option value="CAM-02">CAM-02 · North Entrance</option>
+                    </select>
+
+                    <button
+                      onClick={() => setHudOverlay((h) => !h)}
+                      className={`rounded-xl border px-3.5 py-2 text-xs font-bold transition ${
+                        hudOverlay
+                          ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-200'
+                          : 'border-white/15 bg-slate-900 text-slate-300'
+                      }`}
+                    >
+                      HUD {hudOverlay ? 'ON' : 'OFF'}
+                    </button>
+
+                    <button
+                      onClick={exportEvents}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800"
+                    >
+                      <Download size={14} /> CSV
+                    </button>
+
+                    <button
+                      onClick={() => setFeedFullscreen((f) => !f)}
+                      title={feedFullscreen ? 'Exit fullscreen' : 'Fullscreen feed'}
+                      className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/20 bg-slate-900 text-white hover:bg-slate-800"
+                    >
+                      {feedFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+                    </button>
+                  </div>
                 </div>
-                <h2 className="mt-3 text-2xl font-semibold tracking-tight text-white sm:text-3xl">
-                  {activePage === 'Overview' ? 'Good day, Security Team' : activePage}
-                </h2>
-                <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
-                  {activePage === 'Overview'
-                    ? 'Review vehicle movements, monitor security alerts, and inspect recognition results.'
-                    : `Inspect ${activePage.toLowerCase()} using the current demonstration dataset.`}
-                </p>
+
+                {/* Video Viewport */}
+                <div className={`hud-scanline relative flex w-full items-center justify-center bg-black ${feedFullscreen ? 'flex-1' : 'aspect-video'}`}>
+                  {wsStatus === 'connected' && !videoError ? (
+                    <>
+                      <img
+                        key={streamKey}
+                        src={`${API_BASE}/video_feed?t=${streamKey}`}
+                        alt="Live ANPR camera feed"
+                        onError={() => setVideoError(true)}
+                        className="h-full w-full object-contain"
+                      />
+                      {hudOverlay && (
+                        <div className="pointer-events-none absolute inset-0 p-5">
+                          <div className="absolute left-5 top-5 h-7 w-7 border-l-2 border-t-2 border-cyan-400" />
+                          <div className="absolute right-5 top-5 h-7 w-7 border-r-2 border-t-2 border-cyan-400" />
+                          <div className="absolute bottom-5 left-5 h-7 w-7 border-b-2 border-l-2 border-cyan-400" />
+                          <div className="absolute bottom-5 right-5 h-7 w-7 border-b-2 border-r-2 border-cyan-400" />
+
+                          <div className="inline-flex items-center gap-2.5 rounded-xl border border-white/20 bg-black/75 px-3.5 py-1.5 font-mono text-xs font-bold text-white backdrop-blur-md">
+                            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-500" />
+                            <span>LIVE · {selectedCamera} · {clock.toLocaleTimeString([], { hour12: false })}</span>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="flex flex-col items-center gap-3 p-8 text-center">
+                      <WifiOff size={40} className="text-amber-400" />
+                      <p className="text-base font-bold text-white">
+                        {videoError ? 'Video Stream Interrupted' : 'Waiting for Backend Video Stream'}
+                      </p>
+                      <p className="text-xs text-slate-300">
+                        Ensure backend server is running at {API_BASE}
+                      </p>
+                      {videoError && (
+                        <button
+                          onClick={() => {
+                            setVideoError(false)
+                            bumpStream()
+                          }}
+                          className="mt-1 rounded-xl border border-cyan-400/40 bg-cyan-500/20 px-4 py-2 text-xs font-extrabold text-cyan-200 hover:bg-cyan-500/30"
+                        >
+                          Reconnect Stream
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Hardware Gate Control Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/15 bg-slate-950 px-5 py-3.5">
+                  <div className="flex items-center gap-3">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                      Gate Barrier Status:
+                    </span>
+                    <StatusPill
+                      tone={
+                        gateState === 'LOCKDOWN'
+                          ? 'red'
+                          : gateState === 'AUTO'
+                            ? 'cyan'
+                            : 'green'
+                      }
+                    >
+                      {gateState.replace('_', ' ')}
+                    </StatusPill>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      onClick={() => triggerGateAction('ENTRY_OPEN', 'Entry Boom Barrier Opened')}
+                      className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/20 px-4 py-2 text-xs font-extrabold text-emerald-200 transition hover:bg-emerald-500/30"
+                    >
+                      <Unlock size={15} /> Open Entry
+                    </button>
+                    <button
+                      onClick={() => triggerGateAction('EXIT_OPEN', 'Exit Boom Barrier Opened')}
+                      className="inline-flex items-center gap-2 rounded-xl border border-sky-400/40 bg-sky-500/20 px-4 py-2 text-xs font-extrabold text-sky-200 transition hover:bg-sky-500/30"
+                    >
+                      <Unlock size={15} /> Open Exit
+                    </button>
+                    <button
+                      onClick={() =>
+                        triggerGateAction(
+                          gateState === 'LOCKDOWN' ? 'AUTO' : 'LOCKDOWN',
+                          gateState === 'LOCKDOWN' ? 'Restored Automatic AI Mode' : 'EMERGENCY LOCKDOWN ACTIVATED'
+                        )
+                      }
+                      className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-extrabold transition ${
+                        gateState === 'LOCKDOWN'
+                          ? 'border-cyan-400/50 bg-cyan-500/25 text-cyan-200'
+                          : 'border-rose-400/40 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
+                      }`}
+                    >
+                      <Lock size={15} /> {gateState === 'LOCKDOWN' ? 'Release Lockdown' : 'Emergency Lockdown'}
+                    </button>
+                  </div>
+                </div>
+              </section>
+            </div>
+
+            {/* RIGHT COLUMN (500px WIDE): LATEST SPOTLIGHT + HIGH-VISIBILITY LIVE CAPTURES */}
+            <div className="flex flex-col gap-5">
+              {/* HERO SPOTLIGHT: MOST RECENT CAPTURE */}
+              <section className="relative overflow-hidden rounded-2xl border border-cyan-400/35 bg-gradient-to-br from-cyan-500/15 via-[#0B1224] to-[#080D19] p-5 shadow-[0_12px_35px_-10px_rgba(34,211,238,0.3)]">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Sparkles size={16} className="text-cyan-300" />
+                    <span className="text-xs font-extrabold uppercase tracking-widest text-cyan-200">
+                      Latest Vehicle Capture
+                    </span>
+                  </div>
+                  {latestEvent && (
+                    <StatusPill tone={latestEvent.direction === 'ENTRY' ? 'green' : latestEvent.direction === 'EXIT' ? 'cyan' : 'amber'}>
+                      {latestEvent.direction === 'ENTRY'
+                        ? 'IN · ENTRY'
+                        : latestEvent.direction === 'EXIT'
+                          ? 'OUT · EXIT'
+                          : 'UNKNOWN'}
+                    </StatusPill>
+                  )}
+                </div>
+
+                {latestEvent ? (
+                  <div
+                    onClick={() => setInspectedEvent(latestEvent)}
+                    className="mt-4 flex cursor-pointer items-center gap-4 rounded-xl border border-white/15 bg-black/50 p-3.5 transition hover:border-cyan-400/50"
+                  >
+                    <PlateThumbnail src={latestEvent.crop_image} alt={latestEvent.plate} size="md" />
+                    <div className="min-w-0 flex-1">
+                      <SriLankanPlate plate={latestEvent.plate} size="lg" />
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2.5 text-xs font-bold text-slate-200">
+                        <span className="font-mono text-cyan-300">{latestEvent.time}</span>
+                        <span>•</span>
+                        <span>{latestEvent.camera}</span>
+                        <span>•</span>
+                        <StatusPill tone={latestEvent.registration === 'Registered' ? 'green' : 'red'}>
+                          {latestEvent.registration}
+                        </StatusPill>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-4 rounded-xl border border-white/10 bg-black/40 p-5 text-center text-sm font-medium text-slate-300">
+                    Waiting for incoming vehicles at the gate...
+                  </div>
+                )}
+              </section>
+
+              {/* STREAM VIEW SWITCHER */}
+              <div className="flex items-center justify-between rounded-2xl border border-white/15 bg-[#080E1C] p-2">
+                {(
+                  [
+                    { id: 'SPLIT', label: 'Split IN / OUT' },
+                    { id: 'ALL', label: `All (${events.length})` },
+                    { id: 'ALERTS', label: `Alerts (${alertEvents.length})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setStreamTab(tab.id)}
+                    className={`flex-1 rounded-xl py-2 text-xs font-extrabold tracking-wide transition ${
+                      streamTab === tab.id
+                        ? 'bg-cyan-400 text-slate-950 shadow-[0_0_16px_rgba(34,211,238,0.4)]'
+                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <StatusBadge tone="amber">DEMO MODE</StatusBadge>
-                <button onClick={exportEvents} className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-xs font-semibold text-slate-200 transition hover:border-slate-600 hover:bg-slate-800">
-                  <Download size={15} /> Export events
+
+              {/* STREAM PANELS */}
+              {streamTab === 'SPLIT' ? (
+                <div className="flex flex-1 flex-col gap-5">
+                  {/* IN — ENTRY CAPTURES */}
+                  <section className="flex h-[340px] flex-col overflow-hidden rounded-2xl border border-emerald-400/35 bg-[#080E1C] shadow-[0_10px_30px_-12px_rgba(16,185,129,0.3)]">
+                    <div className="flex items-center justify-between border-b border-emerald-400/25 bg-gradient-to-r from-emerald-500/20 to-transparent px-4 py-3.5">
+                      <div className="flex items-center gap-2.5">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-400/20 text-emerald-300">
+                          <LogIn size={17} />
+                        </span>
+                        <h3 className="text-sm font-extrabold uppercase tracking-wider text-emerald-200">
+                          IN — Entry Captures
+                        </h3>
+                      </div>
+                      <span className="rounded-xl bg-emerald-400 px-3 py-1 font-mono text-sm font-black text-slate-950">
+                        {inEvents.length}
+                      </span>
+                    </div>
+                    <div className="flex-1 overflow-y-auto">
+                      {inEvents.length === 0 ? (
+                        <div className="flex h-full items-center justify-center p-6 text-sm font-medium text-slate-400">
+                          No entry captures yet.
+                        </div>
+                      ) : (
+                        inEvents.map((event) => (
+                          <CaptureRowCard key={event.id} event={event} onSelect={setInspectedEvent} />
+                        ))
+                      )}
+                    </div>
+                  </section>
+
+                  {/* OUT — EXIT CAPTURES */}
+                  <section className="flex h-[340px] flex-col overflow-hidden rounded-2xl border border-sky-400/35 bg-[#080E1C] shadow-[0_10px_30px_-12px_rgba(56,189,248,0.3)]">
+                    <div className="flex items-center justify-between border-b border-sky-400/25 bg-gradient-to-r from-sky-500/20 to-transparent px-4 py-3.5">
+                      <div className="flex items-center gap-2.5">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-400/20 text-sky-300">
+                          <LogOut size={17} />
+                        </span>
+                        <h3 className="text-sm font-extrabold uppercase tracking-wider text-sky-200">
+                          OUT — Exit Captures
+                        </h3>
+                      </div>
+                      <span className="rounded-xl bg-sky-400 px-3 py-1 font-mono text-sm font-black text-slate-950">
+                        {outEvents.length}
+                      </span>
+                    </div>
+                    <div className="flex-1 overflow-y-auto">
+                      {outEvents.length === 0 ? (
+                        <div className="flex h-full items-center justify-center p-6 text-sm font-medium text-slate-400">
+                          No exit captures yet.
+                        </div>
+                      ) : (
+                        outEvents.map((event) => (
+                          <CaptureRowCard key={event.id} event={event} onSelect={setInspectedEvent} />
+                        ))
+                      )}
+                    </div>
+                  </section>
+                </div>
+              ) : (
+                <section className="flex h-[700px] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C]">
+                  <div className="border-b border-white/15 bg-slate-950/80 px-4 py-3.5">
+                    <h3 className="text-sm font-extrabold uppercase tracking-wider text-white">
+                      {streamTab === 'ALL' ? 'Unified Chronological Stream' : 'Unregistered Security Alerts'}
+                    </h3>
+                  </div>
+                  <div className="flex-1 overflow-y-auto">
+                    {(streamTab === 'ALL' ? events : alertEvents).length === 0 ? (
+                      <div className="flex h-full items-center justify-center p-6 text-sm font-medium text-slate-400">
+                        No records in this view yet.
+                      </div>
+                    ) : (
+                      (streamTab === 'ALL' ? events : alertEvents).map((event) => (
+                        <CaptureRowCard key={event.id} event={event} onSelect={setInspectedEvent} />
+                      ))
+                    )}
+                  </div>
+                </section>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== VEHICLE EVENTS PAGE ==================== */}
+        {activePage === 'Vehicle Events' && (
+          <section className="overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C]">
+            <div className="flex flex-col gap-4 border-b border-white/15 p-6 md:flex-row md:items-center md:justify-between">
+              <div>
+                <h2 className="text-lg font-extrabold text-white">Master Vehicle Event Ledger</h2>
+                <p className="mt-1 text-sm text-slate-300">Click any row to inspect plate crop or authorize vehicle.</p>
+              </div>
+              <div className="flex flex-wrap gap-3">
+                <div className="relative">
+                  <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Search plate, event ID..."
+                    className="w-full rounded-xl border border-white/20 bg-slate-950 py-2.5 pl-10 pr-4 text-sm text-white outline-none focus:border-cyan-400 sm:w-72"
+                  />
+                </div>
+                <select
+                  value={directionFilter}
+                  onChange={(e) => setDirectionFilter(e.target.value)}
+                  className="rounded-xl border border-white/20 bg-slate-950 px-4 py-2.5 text-sm font-bold text-white outline-none focus:border-cyan-400"
+                >
+                  <option>All directions</option>
+                  <option>ENTRY</option>
+                  <option>EXIT</option>
+                  <option>UNKNOWN</option>
+                </select>
+                <button
+                  onClick={exportEvents}
+                  className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-slate-900 px-4 py-2.5 text-sm font-bold text-white hover:bg-slate-800"
+                >
+                  <Download size={16} /> Export CSV
                 </button>
               </div>
             </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[960px] text-left">
+                <thead className="bg-slate-950 text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                  <tr>
+                    {['Plate Crop', 'Event / Time', 'Number Plate', 'Camera / Node', 'Confidence', 'Direction', 'Status', 'Action'].map(
+                      (label) => (
+                        <th key={label} className="px-5 py-4">
+                          {label}
+                        </th>
+                      )
+                    )}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/10">
+                  {filteredEvents.map((event) => (
+                    <tr
+                      key={event.id}
+                      onClick={() => setInspectedEvent(event)}
+                      className="cursor-pointer transition hover:bg-white/[0.05]"
+                    >
+                      <td className="px-5 py-4">
+                        <PlateThumbnail src={event.crop_image} alt={event.plate} size="sm" />
+                      </td>
+                      <td className="px-5 py-4">
+                        <div className="font-mono text-sm font-bold text-white">{event.id}</div>
+                        <div className="mt-0.5 text-xs font-medium text-slate-300">{event.time}</div>
+                      </td>
+                      <td className="px-5 py-4">
+                        <SriLankanPlate plate={event.plate} size="sm" />
+                      </td>
+                      <td className="px-5 py-4">
+                        <div className="text-sm font-bold text-white">{event.camera}</div>
+                        <div className="mt-0.5 font-mono text-xs text-slate-300">{event.device}</div>
+                      </td>
+                      <td className="px-5 py-4 font-mono text-sm font-bold text-cyan-300">
+                        {event.confidence.toFixed(1)}%
+                      </td>
+                      <td className="px-5 py-4">
+                        <StatusPill tone={event.direction === 'ENTRY' ? 'green' : event.direction === 'EXIT' ? 'cyan' : 'amber'}>
+                          {event.direction}
+                        </StatusPill>
+                      </td>
+                      <td className="px-5 py-4">
+                        <StatusPill tone={event.registration === 'Registered' ? 'green' : 'red'}>
+                          {event.registration}
+                        </StatusPill>
+                      </td>
+                      <td className="px-5 py-4">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setInspectedEvent(event)
+                          }}
+                          className="rounded-xl border border-white/20 bg-white/5 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-white/15"
+                        >
+                          Inspect
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {filteredEvents.length === 0 && (
+                <div className="p-12 text-center text-base font-medium text-slate-400">No vehicle events match your search.</div>
+              )}
+            </div>
+          </section>
+        )}
 
-            {activePage === 'Overview' && (
-              <>
-                <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                  <MetricCard label="Vehicles currently inside" value="24" note="Illustrative occupancy count" icon={CarFront} color="bg-cyan-400/10 text-cyan-300" />
-                  <MetricCard label="Entries today" value="68" note="Illustrative confirmed entries" icon={ArrowDownLeft} color="bg-emerald-400/10 text-emerald-300" trend="+12.5%" />
-                  <MetricCard label="Exits today" value="44" note="Illustrative confirmed exits" icon={ArrowUpRight} color="bg-sky-400/10 text-sky-300" />
-                  <MetricCard label="Unresolved alerts" value={String(openAlerts)} note="Require operator review" icon={ShieldAlert} color="bg-amber-400/10 text-amber-200" />
-                </div>
-
-                <div className="grid gap-5 xl:grid-cols-[1.6fr_1fr]">
-                  <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-4">
-                      <div>
-                        <h3 className="text-sm font-semibold text-white">Recent vehicle events</h3>
-                        <p className="mt-1 text-xs text-slate-500">Latest illustrative recognition results</p>
+        {/* ==================== SECURITY ALERTS PAGE ==================== */}
+        {activePage === 'Security Alerts' && (
+          <section className="overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C]">
+            <div className="flex flex-col gap-4 border-b border-white/15 p-6 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-lg font-extrabold text-white">Security Alert Triage Queue</h2>
+                <p className="mt-1 text-sm text-slate-300">Review unauthorized plates or approve valid campus vehicles.</p>
+              </div>
+              <div className="flex flex-wrap gap-3">
+                <input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search alerts..."
+                  className="rounded-xl border border-white/20 bg-slate-950 px-4 py-2.5 text-sm text-white outline-none focus:border-cyan-400"
+                />
+                <select
+                  value={alertFilter}
+                  onChange={(e) => setAlertFilter(e.target.value)}
+                  className="rounded-xl border border-white/20 bg-slate-950 px-4 py-2.5 text-sm font-bold text-white outline-none"
+                >
+                  <option>All alerts</option>
+                  <option>Open</option>
+                  <option>Acknowledged</option>
+                  <option>Resolved</option>
+                </select>
+              </div>
+            </div>
+            <div className="divide-y divide-white/10">
+              {filteredAlerts.map((alert) => {
+                const nowAuthorized = whitelistSet.has(normalizePlate(alert.plate))
+                return (
+                  <div key={alert.id} className="flex flex-col gap-4 p-6 sm:flex-row sm:items-center">
+                    <span
+                      className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${
+                        nowAuthorized
+                          ? 'border-emerald-400/40 bg-emerald-400/15 text-emerald-300'
+                          : 'border-rose-400/40 bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      {nowAuthorized ? <ShieldCheck size={24} /> : <AlertTriangle size={24} />}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <SriLankanPlate plate={alert.plate} size="sm" />
+                        <h3 className="text-base font-bold text-white">{alert.title}</h3>
+                        <StatusPill tone={nowAuthorized ? 'green' : 'red'}>
+                          {nowAuthorized ? 'Now Authorized' : `${alert.severity} Priority`}
+                        </StatusPill>
                       </div>
-                      <button onClick={() => setActivePage('Vehicle Events')} className="inline-flex items-center gap-1 text-xs font-medium text-cyan-300 hover:text-cyan-200">
-                        View all <ArrowRight size={14} />
+                      <p className="mt-2 text-sm text-slate-300">{alert.description}</p>
+                      <p className="mt-1 font-mono text-xs text-slate-400">
+                        {alert.id} · {alert.time} · Status: {alert.status}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      {!nowAuthorized && (
+                        <button
+                          onClick={() => addPlateToWhitelist(alert.plate, 'Approved via Alert Triage', 'Gate Pass')}
+                          className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/20 px-4 py-2.5 text-xs font-extrabold text-emerald-200 hover:bg-emerald-500/30"
+                        >
+                          <Check size={16} /> Whitelist
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setSelectedAlert(alert)}
+                        className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-white/20"
+                      >
+                        <Eye size={16} /> Review
                       </button>
                     </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full min-w-[650px] text-left">
-                        <thead className="bg-slate-950/50 text-[10px] uppercase tracking-wider text-slate-500">
-                          <tr>
-                            <th className="px-5 py-3 font-semibold">Vehicle / time</th>
-                            <th className="px-4 py-3 font-semibold">Camera</th>
-                            <th className="px-4 py-3 font-semibold">Direction</th>
-                            <th className="px-4 py-3 font-semibold">Recognition</th>
-                            <th className="px-5 py-3 font-semibold">Status</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/80">
-                          {demoEvents.slice(0, 5).map((event) => (
-                            <tr key={event.id} className="transition hover:bg-slate-800/30">
-                              <td className="px-5 py-4">
-                                <div className="font-mono text-xs font-semibold text-slate-200">{event.plate}</div>
-                                <div className="mt-1 text-[10px] text-slate-500">{event.time} · {event.id}</div>
-                              </td>
-                              <td className="px-4 py-4">
-                                <div className="flex items-center gap-2 text-xs text-slate-300"><Camera size={14} className="text-slate-500" />{event.camera}</div>
-                                <div className="mt-1 text-[10px] text-slate-500">{event.device}</div>
-                              </td>
-                              <td className="px-4 py-4">
-                                <StatusBadge tone={event.direction === 'ENTRY' ? 'green' : event.direction === 'EXIT' ? 'blue' : 'amber'}>{event.direction}</StatusBadge>
-                              </td>
-                              <td className="px-4 py-4">
-                                <div className={`text-xs font-semibold ${event.confidence < 75 ? 'text-amber-300' : 'text-slate-200'}`}>{event.confidence.toFixed(1)}%</div>
-                                <div className="mt-1 h-1 w-16 overflow-hidden rounded-full bg-slate-800">
-                                  <div className={`h-full rounded-full ${event.confidence < 75 ? 'bg-amber-400' : 'bg-cyan-400'}`} style={{ width: `${event.confidence}%` }} />
-                                </div>
-                              </td>
-                              <td className="px-5 py-4">
-                                <StatusBadge tone={event.authorization === 'Authorized' ? 'green' : event.authorization === 'Unauthorized' ? 'red' : 'amber'}>
-                                  {event.authorization}
-                                </StatusBadge>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                    <div className="flex items-center justify-between border-t border-slate-800 px-5 py-3">
-                      <span className="text-[10px] text-slate-500">Showing 5 of {demoEvents.length} demo events</span>
-                      <button onClick={() => setActivePage('Vehicle Events')} className="text-[11px] font-medium text-slate-400 hover:text-white">Open event log</button>
-                    </div>
-                  </section>
+                  </div>
+                )
+              })}
+              {filteredAlerts.length === 0 && (
+                <div className="p-12 text-center text-base font-medium text-slate-400">No security alerts match your filters.</div>
+              )}
+            </div>
+          </section>
+        )}
 
-                  <section className="rounded-xl border border-slate-800 bg-slate-900/50">
-                    <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+        {/* ==================== VEHICLE HISTORY PAGE ==================== */}
+        {activePage === 'Vehicle History' && (
+          <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
+            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+              <div>
+                <h2 className="text-lg font-extrabold text-white">License Plate Audit &amp; History</h2>
+                <p className="mt-1 text-sm text-slate-300">Search any vehicle number plate to inspect entry/exit logs.</p>
+              </div>
+              <div className="relative w-full sm:w-96">
+                <Search size={18} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Enter plate (e.g. CAF 3688)..."
+                  className="w-full rounded-xl border border-white/20 bg-slate-950 py-3 pl-11 pr-4 text-sm text-white outline-none focus:border-cyan-400"
+                />
+              </div>
+            </div>
+            {filteredEvents.length === 0 ? (
+              <div className="mt-6 rounded-2xl border border-white/10 bg-slate-950/60 p-12 text-center text-base font-medium text-slate-400">
+                No matching license plate history found.
+              </div>
+            ) : (
+              <div className="mt-6 grid gap-4 md:grid-cols-2">
+                {filteredEvents.map((event) => (
+                  <div
+                    key={event.id}
+                    onClick={() => setInspectedEvent(event)}
+                    className="flex cursor-pointer items-center justify-between gap-4 rounded-2xl border border-white/15 bg-slate-950/70 p-4 transition hover:border-cyan-400/50"
+                  >
+                    <div className="flex items-center gap-4">
+                      <PlateThumbnail src={event.crop_image} alt={event.plate} />
                       <div>
-                        <h3 className="text-sm font-semibold text-white">Security alerts</h3>
-                        <p className="mt-1 text-xs text-slate-500">Items requiring attention</p>
-                      </div>
-                      <span className="flex h-7 min-w-7 items-center justify-center rounded-lg bg-rose-400/10 px-2 text-xs font-semibold text-rose-300">{openAlerts} open</span>
-                    </div>
-                    <div className="divide-y divide-slate-800/80">
-                      {alerts.slice(0, 4).map((alert) => (
-                        <button key={alert.id} onClick={() => setSelectedAlert(alert)} className="flex w-full gap-3 px-5 py-4 text-left transition hover:bg-slate-800/30">
-                          <span className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${alert.severity === 'High' ? 'bg-rose-400/10 text-rose-300' : 'bg-amber-400/10 text-amber-200'}`}>
-                            {alert.severity === 'High' ? <ShieldAlert size={16} /> : <AlertTriangle size={16} />}
-                          </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="flex items-center gap-2">
-                              <span className="truncate text-xs font-semibold text-slate-200">{alert.title}</span>
-                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${alert.status === 'Open' ? 'bg-rose-400' : alert.status === 'Acknowledged' ? 'bg-amber-300' : 'bg-emerald-400'}`} />
-                            </span>
-                            <span className="mt-1 block truncate text-[11px] text-slate-500">{alert.description}</span>
-                            <span className="mt-2 block text-[10px] text-slate-600">{alert.id} · {alert.time}</span>
-                          </span>
-                          <Eye size={15} className="mt-1 shrink-0 text-slate-600" />
-                        </button>
-                      ))}
-                    </div>
-                    <button onClick={() => setActivePage('Security Alerts')} className="flex w-full items-center justify-center gap-2 border-t border-slate-800 px-5 py-3.5 text-xs font-medium text-cyan-300 hover:bg-slate-800/30">
-                      Review all alerts <ArrowRight size={14} />
-                    </button>
-                  </section>
-                </div>
-
-                <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h3 className="text-sm font-semibold text-white">Monitoring infrastructure</h3>
-                      <p className="mt-1 text-xs text-slate-500">Planned camera and device configuration</p>
-                    </div>
-                    <StatusBadge tone="amber">Not connected</StatusBadge>
-                  </div>
-                  <div className="mt-5 grid gap-3 sm:grid-cols-2">
-                    {[
-                      { id: 'CAM-01', device: 'RPI-01', detail: 'Camera observation point 1' },
-                      { id: 'CAM-02', device: 'RPI-02', detail: 'Camera observation point 2' },
-                    ].map((camera) => (
-                      <div key={camera.id} className="flex items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/40 p-4">
-                        <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-800 text-slate-400"><Camera size={18} /></div>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-slate-200">{camera.id}</div>
-                          <div className="mt-1 text-[11px] text-slate-500">{camera.device} · {camera.detail}</div>
+                        <SriLankanPlate plate={event.plate} size="md" />
+                        <div className="mt-2 font-mono text-xs font-semibold text-slate-300">
+                          {event.id} · {event.time} · {event.camera}
                         </div>
-                        <span className="h-2 w-2 rounded-full bg-slate-600" />
                       </div>
-                    ))}
-                  </div>
-                  <p className="mt-4 text-[11px] leading-5 text-slate-500">Camera IDs identify observation sources only. Entry and exit direction must come from the recognition pipeline, not from the camera ID.</p>
-                </section>
-              </>
-            )}
-
-            {activePage === 'Vehicle Events' && (
-              <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
-                <div className="flex flex-col gap-4 border-b border-slate-800 p-5 md:flex-row md:items-center md:justify-between">
-                  <div>
-                    <h3 className="text-sm font-semibold text-white">Vehicle event log</h3>
-                    <p className="mt-1 text-xs text-slate-500">Search and filter fictional recognition events.</p>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <div className="relative">
-                      <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-                      <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search plate, event, camera..." className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-9 pr-3 text-xs text-white outline-none placeholder:text-slate-600 focus:border-cyan-400/60 sm:w-64" />
                     </div>
-                    <select value={directionFilter} onChange={(e) => setDirectionFilter(e.target.value)} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-slate-300 outline-none focus:border-cyan-400/60">
-                      <option>All directions</option><option>ENTRY</option><option>EXIT</option><option>UNKNOWN</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[850px] text-left">
-                    <thead className="bg-slate-950/50 text-[10px] uppercase tracking-wider text-slate-500">
-                      <tr>{['Event / timestamp', 'Number plate', 'Camera / device', 'Confidence', 'Direction', 'Registration', 'Authorization'].map((label) => <th key={label} className="px-4 py-3 font-semibold first:pl-5 last:pr-5">{label}</th>)}</tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/80">
-                      {filteredEvents.map((event) => (
-                        <tr key={event.id} className="hover:bg-slate-800/30">
-                          <td className="px-4 py-4 pl-5"><div className="text-xs font-semibold text-slate-200">{event.id}</div><div className="mt-1 text-[10px] text-slate-500">{event.time}</div></td>
-                          <td className="px-4 py-4 font-mono text-xs text-white">{event.plate}</td>
-                          <td className="px-4 py-4"><div className="text-xs text-slate-300">{event.camera}</div><div className="mt-1 text-[10px] text-slate-500">{event.device}</div></td>
-                          <td className="px-4 py-4"><span className={event.confidence < 75 ? 'text-amber-300' : 'text-slate-200'}>{event.confidence.toFixed(1)}%</span></td>
-                          <td className="px-4 py-4"><StatusBadge tone={event.direction === 'ENTRY' ? 'green' : event.direction === 'EXIT' ? 'blue' : 'amber'}>{event.direction}</StatusBadge></td>
-                          <td className="px-4 py-4"><StatusBadge tone={event.registration === 'Registered' ? 'green' : 'amber'}>{event.registration}</StatusBadge></td>
-                          <td className="px-4 py-4 pr-5"><StatusBadge tone={event.authorization === 'Authorized' ? 'green' : event.authorization === 'Unauthorized' ? 'red' : 'amber'}>{event.authorization}</StatusBadge></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {filteredEvents.length === 0 && <div className="p-12 text-center text-sm text-slate-500">No demo events match your search.</div>}
-                </div>
-                <div className="border-t border-slate-800 px-5 py-3 text-xs text-slate-500">{filteredEvents.length} of {demoEvents.length} demo events</div>
-              </section>
-            )}
-
-            {activePage === 'Security Alerts' && (
-              <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
-                <div className="flex flex-col gap-4 border-b border-slate-800 p-5 sm:flex-row sm:items-center sm:justify-between">
-                  <div><h3 className="text-sm font-semibold text-white">Alert review queue</h3><p className="mt-1 text-xs text-slate-500">Inspect alerts and record a demo review status.</p></div>
-                  <div className="flex flex-wrap gap-2">
-                    <div className="relative">
-                      <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-                      <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search alerts..." className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-9 pr-3 text-xs outline-none placeholder:text-slate-600 focus:border-cyan-400/60 sm:w-48" />
+                    <div className="flex flex-col items-end gap-2">
+                      <StatusPill tone={event.direction === 'ENTRY' ? 'green' : event.direction === 'EXIT' ? 'cyan' : 'amber'}>
+                        {event.direction}
+                      </StatusPill>
+                      <StatusPill tone={event.registration === 'Registered' ? 'green' : 'red'}>
+                        {event.registration}
+                      </StatusPill>
                     </div>
-                    <select value={alertFilter} onChange={(e) => setAlertFilter(e.target.value)} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs text-slate-300 outline-none">
-                      <option>All alerts</option><option>Open</option><option>Acknowledged</option><option>Resolved</option>
-                    </select>
                   </div>
-                </div>
-                <div className="divide-y divide-slate-800/80">
-                  {filteredAlerts.map((alert) => (
-                    <div key={alert.id} className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center">
-                      <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${alert.severity === 'High' ? 'bg-rose-400/10 text-rose-300' : 'bg-amber-400/10 text-amber-200'}`}><AlertTriangle size={19} /></span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2"><h4 className="text-sm font-semibold text-slate-200">{alert.title}</h4><StatusBadge tone={alert.severity === 'High' ? 'red' : 'amber'}>{alert.severity} priority</StatusBadge></div>
-                        <p className="mt-1 text-xs text-slate-400">{alert.description}</p>
-                        <p className="mt-2 text-[10px] text-slate-600">{alert.id} · {alert.time} · Status: {alert.status}</p>
-                      </div>
-                      <button onClick={() => setSelectedAlert(alert)} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"><Eye size={14} /> Review</button>
-                    </div>
-                  ))}
-                  {filteredAlerts.length === 0 && <div className="p-12 text-center text-sm text-slate-500">No alerts match your filters.</div>}
-                </div>
-              </section>
-            )}
-
-            {activePage === 'Vehicle History' && (
-              <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-6">
-                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-cyan-400/10 text-cyan-300"><Search size={20} /></div>
-                <h3 className="mt-4 text-base font-semibold text-white">Search vehicle history</h3>
-                <p className="mt-2 max-w-lg text-sm leading-6 text-slate-400">Search the demonstration events by plate, event ID, or camera. Real registration details and movement history will be supplied by the team's backend later.</p>
-                <div className="relative mt-5 max-w-lg">
-                  <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-                  <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Enter demo plate or camera ID..." className="w-full rounded-lg border border-slate-700 bg-slate-950 py-3 pl-10 pr-3 text-sm outline-none placeholder:text-slate-600 focus:border-cyan-400/60" />
-                </div>
-                <div className="mt-5 space-y-2">
-                  {filteredEvents.map((event) => <div key={event.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 p-4"><div><div className="font-mono text-sm text-slate-200">{event.plate}</div><div className="mt-1 text-xs text-slate-500">{event.id} · {event.time} · {event.camera}</div></div><StatusBadge tone={event.direction === 'UNKNOWN' ? 'amber' : 'blue'}>{event.direction}</StatusBadge></div>)}
-                  {filteredEvents.length === 0 && <p className="py-5 text-sm text-slate-500">No matching demo records.</p>}
-                </div>
-              </section>
-            )}
-
-            {activePage === 'Analytics' && (
-              <div className="grid gap-5 xl:grid-cols-2">
-                <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
-                  <h3 className="text-sm font-semibold text-white">Illustrative daily traffic</h3>
-                  <p className="mt-1 text-xs text-slate-500">Example hourly vehicle counts · fictional data</p>
-                  <div className="mt-7 flex h-52 items-end gap-3 border-b border-slate-800 pb-2">
-                    {[32, 45, 28, 63, 75, 54, 88, 66, 42, 70, 49, 35].map((height, index) => (
-                      <div key={index} className="group flex h-full flex-1 flex-col items-center justify-end gap-2">
-                        <div title={`${height} illustrative detections`} className="w-full max-w-8 rounded-t-md bg-cyan-400/70 transition hover:bg-cyan-300" style={{ height: `${height}%` }} />
-                        <span className="text-[9px] text-slate-600">{index * 2 + 1}</span>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="mt-3 flex items-center gap-2 text-[11px] text-slate-500"><span className="h-2 w-2 rounded-sm bg-cyan-400" />Illustrative detections by hour</div>
-                </section>
-                <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
-                  <h3 className="text-sm font-semibold text-white">Recognition quality</h3>
-                  <p className="mt-1 text-xs text-slate-500">Based on the six visible demo events</p>
-                  <div className="mt-7 space-y-5">
-                    {[{ label: 'High confidence (90%+)', count: demoEvents.filter((e) => e.confidence >= 90).length, color: 'bg-emerald-400' }, { label: 'Medium confidence (75–89.9%)', count: demoEvents.filter((e) => e.confidence >= 75 && e.confidence < 90).length, color: 'bg-cyan-400' }, { label: 'Low confidence (<75%)', count: demoEvents.filter((e) => e.confidence < 75).length, color: 'bg-amber-400' }].map((item) => (
-                      <div key={item.label}>
-                        <div className="mb-2 flex items-center justify-between text-xs"><span className="text-slate-300">{item.label}</span><span className="text-slate-500">{item.count} events</span></div>
-                        <div className="h-2 overflow-hidden rounded-full bg-slate-800"><div className={`h-full rounded-full ${item.color}`} style={{ width: `${item.count / demoEvents.length * 100}%` }} /></div>
-                      </div>
-                    ))}
-                  </div>
-                  <p className="mt-6 text-[11px] leading-5 text-slate-500">These counts illustrate the interface only. They are not measured system accuracy or real traffic statistics.</p>
-                </section>
+                ))}
               </div>
             )}
+          </section>
+        )}
 
-            <footer className="flex flex-col justify-between gap-2 border-t border-slate-800/80 pt-5 text-[10px] text-slate-600 sm:flex-row">
-              <span>SmartVehicle Security Dashboard · Frontend prototype</span>
-              <span className="flex items-center gap-2"><Command size={12} /> Fictional data · No live system connection</span>
-            </footer>
+        {/* ==================== ANALYTICS PAGE ==================== */}
+        {activePage === 'Analytics' && (
+          <div className="grid gap-6 xl:grid-cols-3">
+            <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
+              <h3 className="text-base font-extrabold text-white">Directional Gate Traffic</h3>
+              <p className="mt-1 text-xs text-slate-300">Real-time ENTRY vs EXIT ratio</p>
+              {(() => {
+                const total = Math.max(metrics.entries + metrics.exits, 1)
+                const entryPct = Math.round((metrics.entries / total) * 100)
+                const exitPct = 100 - entryPct
+                const circumference = 2 * Math.PI * 52
+                const entryDash = (entryPct / 100) * circumference
+
+                return (
+                  <div className="mt-6 flex flex-col items-center">
+                    <div className="relative flex h-40 w-40 items-center justify-center">
+                      <svg className="h-full w-full -rotate-90" viewBox="0 0 120 120">
+                        <circle cx="60" cy="60" r="52" fill="none" stroke="rgba(56,189,248,0.25)" strokeWidth="13" />
+                        <circle
+                          cx="60"
+                          cy="60"
+                          r="52"
+                          fill="none"
+                          stroke="#34d399"
+                          strokeWidth="13"
+                          strokeDasharray={`${entryDash} ${circumference}`}
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                      <div className="absolute text-center">
+                        <div className="font-mono text-3xl font-black text-white">{events.length}</div>
+                        <div className="text-xs font-bold uppercase text-slate-300">Total</div>
+                      </div>
+                    </div>
+
+                    <div className="mt-6 grid w-full grid-cols-2 gap-3">
+                      <div className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-3.5">
+                        <div className="text-xs font-bold text-emerald-200">Entries (IN)</div>
+                        <div className="mt-1 font-mono text-2xl font-black text-white">
+                          {metrics.entries} <span className="text-sm font-normal">({entryPct}%)</span>
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-sky-400/30 bg-sky-500/10 p-3.5">
+                        <div className="text-xs font-bold text-sky-200">Exits (OUT)</div>
+                        <div className="mt-1 font-mono text-2xl font-black text-white">
+                          {metrics.exits} <span className="text-sm font-normal">({exitPct}%)</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })()}
+            </section>
+
+            <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
+              <h3 className="text-base font-extrabold text-white">OCR Confidence Breakdown</h3>
+              <p className="mt-1 text-xs text-slate-300">Recognition accuracy across {events.length} captures</p>
+              <div className="mt-7 space-y-6">
+                {[
+                  {
+                    label: 'High Precision (80%+)',
+                    count: events.filter((e) => e.confidence >= 80).length,
+                    color: 'bg-emerald-400',
+                  },
+                  {
+                    label: 'Standard Precision (50–79.9%)',
+                    count: events.filter((e) => e.confidence >= 50 && e.confidence < 80).length,
+                    color: 'bg-cyan-400',
+                  },
+                  {
+                    label: 'Steep Angle / Motion Blur (<50%)',
+                    count: events.filter((e) => e.confidence < 50).length,
+                    color: 'bg-amber-400',
+                  },
+                ].map((item) => (
+                  <div key={item.label}>
+                    <div className="mb-2 flex items-center justify-between text-sm font-bold">
+                      <span className="text-white">{item.label}</span>
+                      <span className="font-mono text-cyan-300">{item.count}</span>
+                    </div>
+                    <div className="h-3 overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${item.color}`}
+                        style={{ width: events.length > 0 ? `${(item.count / events.length) * 100}%` : '0%' }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
+              <h3 className="text-base font-extrabold text-white">Most Frequent Plates</h3>
+              <p className="mt-1 text-xs text-slate-300">Top recurring vehicles in current session</p>
+              <div className="mt-5 space-y-3">
+                {(() => {
+                  const counts = new Map<string, number>()
+                  events.forEach((e) => counts.set(e.plate, (counts.get(e.plate) || 0) + 1))
+                  const top = Array.from(counts.entries())
+                    .sort((a, b) => b[1] - a[1])
+                    .slice(0, 5)
+                  if (top.length === 0) {
+                    return <div className="py-10 text-center text-sm text-slate-400">Waiting for detections...</div>
+                  }
+                  return top.map(([plate, count]) => (
+                    <div
+                      key={plate}
+                      className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-950/70 px-4 py-3"
+                    >
+                      <SriLankanPlate plate={plate} size="sm" />
+                      <span className="rounded-lg bg-cyan-400/20 px-3 py-1 font-mono text-sm font-black text-cyan-300">
+                        {count}x
+                      </span>
+                    </div>
+                  ))
+                })()}
+              </div>
+            </section>
           </div>
-        </main>
-      </div>
+        )}
 
-      {selectedAlert && (
-        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" onClick={() => setSelectedAlert(null)}>
-          <div role="dialog" aria-modal="true" aria-labelledby="alert-title" className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#0d1525] p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-start justify-between">
-              <span className={`flex h-11 w-11 items-center justify-center rounded-xl ${selectedAlert.severity === 'High' ? 'bg-rose-400/10 text-rose-300' : 'bg-amber-400/10 text-amber-200'}`}><ShieldAlert size={22} /></span>
-              <button onClick={() => setSelectedAlert(null)} aria-label="Close alert" className="text-slate-500 hover:text-white"><X size={19} /></button>
+        {/* ==================== WHITELIST / SETTINGS PAGE ==================== */}
+        {activePage === 'Settings' && (
+          <div className="grid gap-6 lg:grid-cols-[420px_1fr]">
+            <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
+              <div className="flex items-center gap-3">
+                <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-400/40 bg-emerald-400/15 text-emerald-300">
+                  <SlidersHorizontal size={20} />
+                </span>
+                <div>
+                  <h2 className="text-base font-extrabold text-white">Authorize Campus Vehicle</h2>
+                  <p className="text-xs text-slate-300">Add plate number to instant gate whitelist</p>
+                </div>
+              </div>
+
+              <form
+                className="mt-6 space-y-4"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (!newPlateInput.trim()) return
+                  addPlateToWhitelist(newPlateInput, newOwnerInput, newRoleInput)
+                  setNewPlateInput('')
+                  setNewOwnerInput('')
+                }}
+              >
+                <div>
+                  <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                    License Plate Number
+                  </label>
+                  <input
+                    value={newPlateInput}
+                    onChange={(e) => setNewPlateInput(e.target.value.toUpperCase())}
+                    placeholder="e.g. CAF 3688"
+                    className="mt-2 w-full rounded-xl border border-white/20 bg-slate-950 px-4 py-3 font-mono text-base font-bold text-white outline-none focus:border-cyan-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                    Owner / Department
+                  </label>
+                  <input
+                    value={newOwnerInput}
+                    onChange={(e) => setNewOwnerInput(e.target.value)}
+                    placeholder="e.g. Dr. Perera — Robotics Lab"
+                    className="mt-2 w-full rounded-xl border border-white/20 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-cyan-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                    Pass Category
+                  </label>
+                  <select
+                    value={newRoleInput}
+                    onChange={(e) => setNewRoleInput(e.target.value)}
+                    className="mt-2 w-full rounded-xl border border-white/20 bg-slate-950 px-4 py-3 text-sm font-bold text-white outline-none focus:border-cyan-400"
+                  >
+                    <option>Faculty Staff</option>
+                    <option>Student Pass</option>
+                    <option>Administration</option>
+                    <option>Official Fleet</option>
+                  </select>
+                </div>
+                <button
+                  type="submit"
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-emerald-400 py-3.5 text-sm font-black text-slate-950 shadow-[0_0_24px_rgba(34,211,238,0.4)] transition hover:opacity-95"
+                >
+                  <Plus size={18} /> Add to Authorized Fleet
+                </button>
+              </form>
+            </section>
+
+            <section className="overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C]">
+              <div className="border-b border-white/15 px-6 py-4">
+                <h2 className="text-base font-extrabold text-white">Authorized Fleet Directory ({whitelist.length})</h2>
+                <p className="text-xs text-slate-300">Registered plates automatically unlock and clear alerts.</p>
+              </div>
+              <div className="divide-y divide-white/10">
+                {whitelist.map((item) => (
+                  <div key={item.plate} className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
+                    <div className="flex items-center gap-4">
+                      <SriLankanPlate plate={item.plate} size="md" />
+                      <div>
+                        <div className="text-sm font-bold text-white">{item.owner}</div>
+                        <div className="mt-0.5 text-xs font-medium text-slate-300">
+                          {item.role} · Added {item.addedAt}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => removePlateFromWhitelist(item.plate)}
+                      className="inline-flex items-center gap-2 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3.5 py-2 text-xs font-extrabold text-rose-200 hover:bg-rose-500/25"
+                    >
+                      <Trash2 size={15} /> Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </div>
+        )}
+
+        <footer className="flex flex-col justify-between gap-2 border-t border-white/10 pt-4 text-xs font-medium text-slate-400 sm:flex-row">
+          <span>SmartVehicle Vision Pro · Connected to {API_BASE}</span>
+          <span className="flex items-center gap-2 font-mono text-emerald-300">
+            <Wifi size={14} /> Real-Time Edge Telemetry Active
+          </span>
+        </footer>
+      </main>
+
+      {/* ==================== VEHICLE INSPECTION MODAL ==================== */}
+      {inspectedEvent && (
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
+          onClick={() => setInspectedEvent(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-lg overflow-hidden rounded-2xl border border-white/20 bg-[#090F1E] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/15 bg-slate-950 px-6 py-4">
+              <div className="flex items-center gap-2.5">
+                <CarFront size={20} className="text-cyan-400" />
+                <h3 className="text-base font-extrabold text-white">Capture Inspection · {inspectedEvent.id}</h3>
+              </div>
+              <button onClick={() => setInspectedEvent(null)} className="text-slate-300 hover:text-white">
+                <X size={20} />
+              </button>
             </div>
-            <h3 id="alert-title" className="mt-5 text-lg font-semibold text-white">{selectedAlert.title}</h3>
-            <p className="mt-2 text-sm leading-6 text-slate-400">{selectedAlert.description}</p>
-            <div className="mt-5 space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-xs">
-              <div className="flex justify-between gap-3"><span className="text-slate-500">Alert ID</span><span className="font-mono text-slate-300">{selectedAlert.id}</span></div>
-              <div className="flex justify-between gap-3"><span className="text-slate-500">Severity</span><span className="text-slate-300">{selectedAlert.severity}</span></div>
-              <div className="flex justify-between gap-3"><span className="text-slate-500">Reported time</span><span className="text-slate-300">{selectedAlert.time}</span></div>
-              <div className="flex justify-between gap-3"><span className="text-slate-500">Current status</span><span className="text-slate-300">{selectedAlert.status}</span></div>
-            </div>
-            <p className="mt-4 text-[11px] leading-5 text-slate-500">An alert is a request for review, not proof of wrongdoing. These actions change local demo state only.</p>
-            <div className="mt-6 flex flex-wrap justify-end gap-2">
-              <button onClick={() => updateAlert(selectedAlert.id, 'Resolved')} className="inline-flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-2.5 text-xs font-medium text-slate-300 hover:bg-slate-800"><CheckCircle2 size={14} /> Resolve</button>
-              <button onClick={() => updateAlert(selectedAlert.id, 'Acknowledged')} className="inline-flex items-center gap-2 rounded-lg bg-cyan-400 px-3 py-2.5 text-xs font-semibold text-slate-950 hover:bg-cyan-300"><Check size={14} /> Acknowledge</button>
+
+            <div className="space-y-5 p-6">
+              <div className="flex flex-col items-center justify-center gap-4 rounded-2xl border border-white/15 bg-black/70 p-6">
+                <PlateThumbnail src={inspectedEvent.crop_image} alt={inspectedEvent.plate} size="lg" />
+                <SriLankanPlate plate={inspectedEvent.plate} size="lg" />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-sm">
+                <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
+                  <span className="text-xs font-bold text-slate-400">Direction</span>
+                  <div className="mt-1 font-extrabold text-white">{inspectedEvent.direction}</div>
+                </div>
+                <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
+                  <span className="text-xs font-bold text-slate-400">Capture Time</span>
+                  <div className="mt-1 font-mono font-extrabold text-white">{inspectedEvent.time}</div>
+                </div>
+                <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
+                  <span className="text-xs font-bold text-slate-400">Camera / Edge</span>
+                  <div className="mt-1 font-mono font-extrabold text-white">
+                    {inspectedEvent.camera} ({inspectedEvent.device})
+                  </div>
+                </div>
+                <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
+                  <span className="text-xs font-bold text-slate-400">OCR Confidence</span>
+                  <div className="mt-1 font-mono font-extrabold text-cyan-300">{inspectedEvent.confidence.toFixed(1)}%</div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/15 pt-4">
+                <StatusPill tone={inspectedEvent.registration === 'Registered' ? 'green' : 'red'}>
+                  {inspectedEvent.registration}
+                </StatusPill>
+                <div className="flex gap-2.5">
+                  {inspectedEvent.registration !== 'Registered' && (
+                    <button
+                      onClick={() => {
+                        addPlateToWhitelist(inspectedEvent.plate, 'Authorized via Inspection', 'Campus Pass')
+                        setInspectedEvent(null)
+                      }}
+                      className="inline-flex items-center gap-2 rounded-xl bg-emerald-400 px-4 py-2.5 text-xs font-black text-slate-950 hover:bg-emerald-300"
+                    >
+                      <Check size={16} /> Authorize Plate
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setInspectedEvent(null)}
+                    className="rounded-xl border border-white/20 px-4 py-2.5 text-xs font-bold text-white hover:bg-white/10"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
       )}
 
+      {/* ==================== ALERT REVIEW MODAL ==================== */}
+      {selectedAlert && (
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
+          onClick={() => setSelectedAlert(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-md rounded-2xl border border-white/20 bg-[#090F1E] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between">
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-400/40 bg-rose-500/20 text-rose-300">
+                <ShieldAlert size={24} />
+              </span>
+              <button onClick={() => setSelectedAlert(null)} className="text-slate-400 hover:text-white">
+                <X size={20} />
+              </button>
+            </div>
+            <h3 className="mt-4 text-lg font-extrabold text-white">{selectedAlert.title}</h3>
+            <div className="mt-3">
+              <SriLankanPlate plate={selectedAlert.plate} size="md" />
+            </div>
+            <p className="mt-3 text-sm text-slate-300">{selectedAlert.description}</p>
+            <div className="mt-4 space-y-2.5 rounded-xl border border-white/10 bg-slate-950 p-4 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-400">Alert ID</span>
+                <span className="font-mono font-bold text-white">{selectedAlert.id}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Reported Time</span>
+                <span className="font-mono font-bold text-white">{selectedAlert.time}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Status</span>
+                <span className="font-bold text-amber-300">{selectedAlert.status}</span>
+              </div>
+            </div>
+            <div className="mt-6 flex flex-wrap justify-end gap-2.5">
+              <button
+                onClick={() => updateAlert(selectedAlert.id, 'Resolved')}
+                className="inline-flex items-center gap-2 rounded-xl border border-white/20 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-white/10"
+              >
+                <CheckCircle2 size={16} /> Resolve
+              </button>
+              <button
+                onClick={() => updateAlert(selectedAlert.id, 'Acknowledged')}
+                className="inline-flex items-center gap-2 rounded-xl bg-cyan-400 px-4 py-2.5 text-xs font-black text-slate-950 hover:bg-cyan-300"
+              >
+                <Check size={16} /> Acknowledge
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TOAST NOTIFICATION */}
       {toast && (
-        <div role="status" className="fixed bottom-5 right-5 z-[80] flex max-w-sm items-center gap-3 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-slate-200 shadow-2xl">
-          <CheckCircle2 size={17} className="shrink-0 text-emerald-300" />{toast}
-          <button onClick={() => setToast('')} aria-label="Dismiss notification" className="ml-2 text-slate-500 hover:text-white"><X size={15} /></button>
+        <div
+          role="status"
+          className="fixed bottom-6 right-6 z-[85] flex max-w-md items-center gap-3 rounded-2xl border border-cyan-400/40 bg-[#091020] px-5 py-3.5 text-sm font-bold text-white shadow-[0_12px_35px_rgba(0,0,0,0.7)]"
+        >
+          <CheckCircle2 size={20} className="shrink-0 text-emerald-400" />
+          <span>{toast}</span>
+          <button onClick={() => setToast('')} className="ml-2 text-slate-400 hover:text-white">
+            <X size={16} />
+          </button>
         </div>
       )}
     </div>

@@ -26,6 +26,7 @@ datasets/
 # YOLO training runs and model weights
 runs/
 
+<<<<<<< HEAD
 # Python logs
 *.log
 
@@ -37,3 +38,24 @@ duplicate_events_backup.json
 # Node dependencies and build output
 node_modules/
 dist/
+=======
+# Ignore Python cache files
+__pycache__/
+*.pyc
+
+edge_computing/venv/
+*.pt
+
+PH3042_Robotics_env/
+venv/
+**/venv/
+datasets/
+captures/
+**/phase*_output/
+**/*.MOV
+**/*.mp4
+**/*.onnx
+**/*.pt
+!**/best.pt
+node_modules/
+>>>>>>> 142dae2 (Add Phase 4 real-time LPR pipeline and React dashboard integration)

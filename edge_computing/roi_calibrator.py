@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 
-VIDEO_SOURCE = r"C:\Users\kavee\Downloads\numberplate_video_1\2026_11_02_08_03_IMG_0135.MOV"
+VIDEO_SOURCE = r"C:\Users\kavee\Downloads\numberplate_video_1\2026_11_02_16_43_IMG_0146.MOV"
 
 points = []
 
