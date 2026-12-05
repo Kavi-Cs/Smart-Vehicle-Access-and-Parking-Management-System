@@ -1,0 +1,59 @@
+================================================================================
+PHASE 5 REAL-TIME SRI LANKAN LPR — ARCHITECTURE & OPTIMIZATION ROADMAP
+================================================================================
+
+1. IMPLEMENTED PRODUCTION FEATURES (phase5_realtime_lpr.py)
+--------------------------------------------------------------------------------
+- Threaded Producer-Consumer Stream (RTSPLatestFrameGrabber):
+  Dedicated background capture thread that drains stale frames to eliminate RTSP
+  buffer bloat, paired with an exponential-backoff auto-reconnect watchdog for
+  uninterrupted 24/7 stream recovery.
+
+- Primary ONNX OCR (fast-plate-ocr / cct-s-v1-global-model):
+  Fixed PlatePrediction NamedTuple charprobs unpacking to extract true
+  per-character mean confidence scores. Passing --profile pi5 automatically
+  disables heavy EasyOCR fallback so the pipeline runs pure lightweight ONNX OCR.
+
+- Bumper-to-Bumper Tailgating Protection & Ownership Scoring:
+  Uses compute_clamped_vehicle_roi() to dynamically clamp lower bounding boxes
+  when foreground vehicles overlap in queues, and assign_plates_to_vehicles()
+  to exclusively bind each detected plate to its true owner vehicle.
+
+- Composite Quality Score (Q in [0, 1]) & Bucketed Top-3 Buffer:
+  Scores candidate crops using Laplacian sharpness, bounding box area, bimodal
+  1-line/2-line aspect-ratio geometry, anti-glare whiteout penalty (P_glare),
+  and boundary-clipping penalty (P_edge), enforced with temporal frame spacing
+  (--min-crop-gap) to retain the 3 sharpest diverse crops per vehicle.
+
+- Multi-Crop Consensus + Position-Wise Character Alignment + DMT Grammar:
+  Performs majority voting across all Top-3 crops, falls back to weighted
+  slot-by-slot character alignment on ties, and repairs/validates outputs
+  against Sri Lankan DMT plate formats (2-letter, 3-letter, and old numeric).
+
+- 5-State Lifecycle & Stationary Spatial Lock Cache:
+  Manages vehicle tracks across OUTSIDE_ZONE -> COLLECTING -> OCR_PENDING ->
+  LOCKED / EXPIRED states with Dual-Trigger locking (A1_EARLY_QUORUM,
+  A2_DWELL_TIMEOUT, B_EXIT_GATED) and an IoU >= 0.60 spatial cache (90s TTL)
+  to prevent duplicate reads when vehicles idle at the barrier gate.
+
+
+2. REMAINING EDGE OPTIMIZATIONS FOR RASPBERRY PI 5 DEPLOYMENT
+--------------------------------------------------------------------------------
+1. Export Both YOLO Models from PyTorch (.pt) to ONNX / OpenVINO:
+   - Current Bottleneck: While OCR runs on ONNX, veh_model (yolo11n.pt) and
+     plate_model (finetune_steep_angle_final/weights/best.pt) still load as
+     PyTorch (.pt) weights, consuming 1GB+ RAM and increasing inference latency
+     on Raspberry Pi 5 (ARM Cortex-A76 CPU).
+   - Solution: Export both models to OpenVINO (FP16/INT8) or simplified ONNX
+     (with dynamic=True on the plate detector for batched crops) and pass the
+     exported paths via --vehicle-model and --plate-model CLI flags.
+
+2. Add a Classical CV Motion Gatekeeper for Idle Frames:
+   - Current Bottleneck: veh_model.track() currently runs on every incoming
+     frame even when the gate is completely empty.
+   - Solution: Integrate a lightweight MOG2 background subtraction + morphological
+     filtering gatekeeper (cv2.createBackgroundSubtractorMOG2). When no
+     foreground motion exceeds the area threshold and no active tracks are in
+     the focal zone, skip YOLO inference to cut idle CPU utilization and
+     thermal throttling by ~65%.
+================================================================================
