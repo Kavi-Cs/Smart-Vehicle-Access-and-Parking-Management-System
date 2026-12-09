@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
 from typing import Literal
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 from fastapi import (
     FastAPI,
@@ -27,6 +29,7 @@ from sqlalchemy.orm import Session
 import os
 import secrets
 from dotenv import load_dotenv
+from fastapi.middleware.cors import CORSMiddleware
 
 import models
 
@@ -50,6 +53,17 @@ app = FastAPI(
     title="SmartVehicle API",
     version="0.3.0",
     lifespan=lifespan
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # ---------- CAMERA SERVICE AUTHENTICATION ----------
@@ -430,6 +444,40 @@ def list_vehicle_events(
         for log in logs
     ]
 
+@app.get("/vehicle-history/{registration_number}")
+def get_vehicle_history(
+    registration_number: str,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(require_admin),
+):
+    normalized_number = registration_number.strip().upper()
+
+    logs = (
+        db.query(models.VehicleLog)
+        .filter(
+            models.VehicleLog.registration_number == normalized_number
+        )
+        .order_by(models.VehicleLog.timestamp.desc())
+        .all()
+    )
+
+    return {
+        "registration_number": normalized_number,
+        "total_events": len(logs),
+        "history": [
+            {
+                "id": log.id,
+                "registration_number": log.registration_number,
+                "direction": log.direction,
+                "camera_id": log.camera_id,
+                "authorized": log.authorized,
+                "timestamp": log.timestamp,
+                "vehicle_id": log.vehicle_id,
+            }
+            for log in logs
+        ],
+    }
+
 # ---------- VEHICLE EVENT RECORDING ----------
 
 @app.post("/vehicle-events", status_code=201)
@@ -604,6 +652,9 @@ def get_occupancy(
 
 # ---------- SECURITY ALERTS ----------
 
+class AlertStatusUpdate(BaseModel):
+    status: Literal["acknowledged", "resolved"]
+
 @app.get("/security-alerts")
 def get_security_alerts(
     db: Session = Depends(get_db),
@@ -622,6 +673,10 @@ def get_security_alerts(
 
     return {
         "total_alerts": len(alerts),
+        "unresolved_alerts": sum(
+            1 for alert in alerts
+            if alert.alert_status != "resolved"
+        ),
         "alerts": [
             {
                 "id": alert.id,
@@ -629,12 +684,64 @@ def get_security_alerts(
                 "direction": alert.direction,
                 "timestamp": alert.timestamp,
                 "vehicle_id": alert.vehicle_id,
+                "status": alert.alert_status,
+                "acknowledged_at": alert.acknowledged_at,
+                "resolved_at": alert.resolved_at,
                 "message": (
                     "Vehicle is not registered or has not been approved."
                 )
             }
             for alert in alerts
         ]
+    }
+
+@app.patch("/security-alerts/{alert_id}")
+def update_security_alert(
+    alert_id: int,
+    update: AlertStatusUpdate,
+    db: Session = Depends(get_db),
+    admin: models.User = Depends(require_admin),
+):
+    alert = (
+        db.query(models.VehicleLog)
+        .filter(
+            models.VehicleLog.id == alert_id,
+            models.VehicleLog.authorized.is_(False),
+        )
+        .first()
+    )
+
+    if alert is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Security alert not found.",
+        )
+
+    if alert.alert_status == "resolved":
+        raise HTTPException(
+            status_code=409,
+            detail="This alert has already been resolved.",
+        )
+
+    if update.status == "acknowledged":
+        alert.alert_status = "acknowledged"
+        alert.acknowledged_at = datetime.now(timezone.utc)
+
+    elif update.status == "resolved":
+        alert.alert_status = "resolved"
+        alert.resolved_at = datetime.now(timezone.utc)
+
+    db.commit()
+    db.refresh(alert)
+
+    return {
+        "message": "Security alert updated successfully.",
+        "alert": {
+            "id": alert.id,
+            "status": alert.alert_status,
+            "acknowledged_at": alert.acknowledged_at,
+            "resolved_at": alert.resolved_at,
+        },
     }
 
 # ---------- DASHBOARD STATISTICS ----------
@@ -670,6 +777,37 @@ def get_dashboard_stats(
         .count()
     )
 
+    # Calculate today's date using Sri Lankan local time.
+    local_now = datetime.now(ZoneInfo("Asia/Colombo"))
+    local_midnight = local_now.replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    next_midnight = local_midnight.replace(day=local_midnight.day) + timedelta(days=1)
+
+    # Convert the local date boundaries to UTC.
+    start_utc = local_midnight.astimezone(timezone.utc)
+    end_utc = next_midnight.astimezone(timezone.utc)
+
+    entries_today = (
+        db.query(models.VehicleLog)
+        .filter(
+            models.VehicleLog.direction == "entry",
+            models.VehicleLog.timestamp >= start_utc,
+            models.VehicleLog.timestamp < end_utc,
+        )
+        .count()
+    )
+
+    exits_today = (
+        db.query(models.VehicleLog)
+        .filter(
+            models.VehicleLog.direction == "exit",
+            models.VehicleLog.timestamp >= start_utc,
+            models.VehicleLog.timestamp < end_utc,
+        )
+        .count()
+    )
+
     occupancy = get_occupancy(db)
 
     return {
@@ -678,7 +816,9 @@ def get_dashboard_stats(
         "approved_vehicles": approved_vehicles,
         "rejected_vehicles": rejected_vehicles,
         "vehicles_inside": occupancy["vehicles_inside"],
-        "unauthorized_events": unauthorized_events
+        "unauthorized_events": unauthorized_events,
+        "entries_today": entries_today,
+        "exits_today": exits_today,
     }
 
 # ---------- USER REGISTRATION ----------

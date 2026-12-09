@@ -35,6 +35,17 @@ import {
   X,
 } from 'lucide-react'
 
+import Login from './components/Login'
+import {
+  getCurrentUser,
+  getToken,
+  clearToken,
+  getVehicleEvents,
+  getSecurityAlerts,
+  getDashboardStats,
+  updateSecurityAlert,
+} from './services/api'
+
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') || 'http://localhost:8000'
 const WS_URL =
   (import.meta.env.VITE_WS_URL as string | undefined) ||
@@ -51,7 +62,7 @@ type VehicleEvent = {
   time: string
   camera: string
   device: string
-  confidence: number
+  confidence?: number
   direction: Direction
   registration: 'Registered' | 'Not Registered'
   authorization: 'Authorized' | 'Unauthorized' | 'Unverified'
@@ -297,9 +308,11 @@ function CaptureRowCard({
           <span className="text-slate-600">•</span>
           <span>{event.camera}</span>
           <span className="text-slate-600">•</span>
-          <span className={`font-mono ${event.confidence >= 70 ? 'text-emerald-300' : 'text-amber-300'}`}>
-            {event.confidence.toFixed(0)}% conf
-          </span>
+          {event.confidence !== undefined && (
+            <span className={`font-mono ${event.confidence >= 70 ? 'text-emerald-300' : 'text-amber-300'}`}>
+              {event.confidence.toFixed(0)}% conf
+            </span>
+          )}
         </div>
       </div>
       <div className="flex flex-col items-end gap-2">
@@ -312,7 +325,11 @@ function CaptureRowCard({
   )
 }
 
-function useLiveVehicleFeed(soundEnabled: boolean, whitelistSet: Set<string>) {
+function useLiveVehicleFeed(
+  soundEnabled: boolean,
+  whitelistSet: Set<string>,
+  enabled: boolean
+) {
   const [events, setEvents] = useState<VehicleEvent[]>([])
   const [alerts, setAlerts] = useState<SecurityAlert[]>([])
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting')
@@ -328,6 +345,11 @@ function useLiveVehicleFeed(soundEnabled: boolean, whitelistSet: Set<string>) {
   whitelistRef.current = whitelistSet
 
   useEffect(() => {
+    if (!enabled) {
+      setWsStatus('disconnected')
+      return
+    }
+
     let cancelled = false
 
     function buildAlert(payload: VehicleEvent): SecurityAlert {
@@ -359,32 +381,47 @@ function useLiveVehicleFeed(soundEnabled: boolean, whitelistSet: Set<string>) {
 
     async function loadHistory() {
       try {
-        const res = await fetch(`${API_BASE}/api/events`)
-        if (!res.ok) return
-        const data: VehicleEvent[] | { events?: VehicleEvent[] } = await res.json()
-        const history: VehicleEvent[] = Array.isArray(data) ? data : data.events ?? []
+        const history = await getVehicleEvents()
+
         if (cancelled) return
 
-        const uniqueHistory: VehicleEvent[] = []
-        const seededAlerts: SecurityAlert[] = []
+        const mappedEvents: VehicleEvent[] = history.map((log: {
+          id: number
+          registration_number: string
+          direction: string
+          camera_id: string
+          authorized: boolean
+          timestamp: string
+          vehicle_id: number | null
+        }) => ({
+          id: String(log.id),
+          plate: log.registration_number,
+          time: new Date(log.timestamp).toLocaleString('en-GB', {
+            timeZone: 'Asia/Colombo',
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          }),
+          camera: log.camera_id,
+          device: 'Backend',
+          direction: log.direction.toUpperCase() as Direction,
+          registration: log.vehicle_id !== null ? 'Registered' : 'Not Registered',
+          authorization: log.authorized ? 'Authorized' : 'Unauthorized',
+        }))
 
-        for (const ev of history) {
-          if (!ev?.id || seenIdsRef.current.has(ev.id)) continue
-          seenIdsRef.current.add(ev.id)
-          uniqueHistory.push(ev)
+        const uniqueHistory = mappedEvents.filter(
+          (event) => !seenIdsRef.current.has(event.id)
+        )
 
-          const isWhitelisted = whitelistRef.current.has(normalizePlate(ev.plate))
-          if (ev.registration === 'Not Registered' && !isWhitelisted && seededAlerts.length < 120) {
-            seededAlerts.push(buildAlert(ev))
-          }
-        }
+        uniqueHistory.forEach((event) => seenIdsRef.current.add(event.id))
 
         setEvents(uniqueHistory.slice(0, 500))
-        if (seededAlerts.length > 0) {
-          setAlerts(seededAlerts)
-        }
       } catch (err) {
-        console.error('Failed to load event history', err)
+        console.error('Failed to load database event history:', err)
       }
     }
 
@@ -430,12 +467,43 @@ function useLiveVehicleFeed(soundEnabled: boolean, whitelistSet: Set<string>) {
       if (reconnectTimeoutRef.current) window.clearTimeout(reconnectTimeoutRef.current)
       wsRef.current?.close()
     }
-  }, [])
+  }, [enabled])
 
   return { events, setAlerts, alerts, wsStatus, streamKey, bumpStream: () => setStreamKey((k) => k + 1) }
 }
 
 export default function App() {
+    const [currentUser, setCurrentUser] = useState<{
+    email: string
+    role: string
+  } | null>(null)
+
+  const [authLoading, setAuthLoading] = useState(true)
+
+  useEffect(() => {
+    async function checkSession() {
+      if (!getToken()) {
+        setAuthLoading(false)
+        return
+      }
+
+      try {
+        const user = await getCurrentUser()
+
+        if (user.role === 'admin') {
+          setCurrentUser(user)
+        } else {
+          clearToken()
+        }
+      } catch {
+        clearToken()
+      } finally {
+        setAuthLoading(false)
+      }
+    }
+
+    checkSession()
+  }, [])
   const [activePage, setActivePage] = useState<PageId>('Overview')
   const [search, setSearch] = useState('')
   const [directionFilter, setDirectionFilter] = useState('All directions')
@@ -451,6 +519,11 @@ export default function App() {
   const [soundEnabled, setSoundEnabled] = useState(true)
   const [gateState, setGateState] = useState<'AUTO' | 'ENTRY_OPEN' | 'EXIT_OPEN' | 'LOCKDOWN'>('AUTO')
   const [clock, setClock] = useState(() => new Date())
+  const [backendStats, setBackendStats] = useState({
+    vehicles_inside: 0,
+    entries_today: 0,
+    exits_today: 0,
+  })
 
   const toastTimerRef = useRef<number | null>(null)
 
@@ -500,8 +573,105 @@ export default function App() {
 
   const { events: rawEvents, alerts, setAlerts, wsStatus, streamKey, bumpStream } = useLiveVehicleFeed(
     soundEnabled,
-    whitelistSet
+    whitelistSet,
+    currentUser !== null
   )
+
+  // Load dashboard statistics from PostgreSQL
+  useEffect(() => {
+    if (!currentUser) return
+
+    let cancelled = false
+
+    async function loadDashboardStats() {
+      try {
+        const data = await getDashboardStats()
+
+        if (cancelled) return
+
+        setBackendStats({
+          vehicles_inside: data.vehicles_inside,
+          entries_today: data.entries_today,
+          exits_today: data.exits_today,
+        })
+      } catch (error) {
+        console.error('Failed to load dashboard statistics:', error)
+      }
+    }
+
+    loadDashboardStats()
+
+    const refreshTimer = window.setInterval(loadDashboardStats, 10000)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(refreshTimer)
+    }
+  }, [currentUser])
+
+  // Load persistent security alerts from PostgreSQL
+  useEffect(() => {
+    if (!currentUser) return
+
+    let cancelled = false
+
+    async function loadSecurityAlerts() {
+      try {
+        const data = await getSecurityAlerts()
+
+        if (cancelled) return
+
+        const statusMap: Record<string, AlertStatus> = {
+          open: 'Open',
+          acknowledged: 'Acknowledged',
+          resolved: 'Resolved',
+        }
+
+        const mappedAlerts: SecurityAlert[] = data.alerts.map((alert: {
+          id: number
+          registration_number: string
+          direction: string
+          timestamp: string
+          status: string
+          message: string
+        }) => ({
+          id: String(alert.id),
+          title: 'Unauthorized vehicle detected',
+          description: `${alert.direction.toUpperCase()} · ${alert.message}`,
+          plate: alert.registration_number,
+          time: new Date(alert.timestamp).toLocaleString('en-GB', {
+            timeZone: 'Asia/Colombo',
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          }),
+          severity: 'High',
+          status: statusMap[alert.status] ?? 'Open',
+        }))
+
+        setAlerts(mappedAlerts)
+      } catch (error) {
+        console.error('Failed to load security alerts:', error)
+      }
+    }
+
+    // Load immediately when the administrator logs in
+    loadSecurityAlerts()
+
+    // Refresh alerts every 10 seconds
+    const refreshTimer = window.setInterval(() => {
+      loadSecurityAlerts()
+    }, 5000)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(refreshTimer)
+    }
+  }, [currentUser, setAlerts])
 
   useEffect(() => {
     if (wsStatus === 'connected') setVideoError(false)
@@ -552,10 +722,17 @@ export default function App() {
   const alertEvents = useMemo(() => events.filter((e) => e.registration === 'Not Registered'), [events])
 
   const metrics = useMemo(() => {
-    const inside = Math.max(inEvents.length - outEvents.length, 0)
-    const unresolved = alerts.filter((a) => a.status === 'Open' && !whitelistSet.has(normalizePlate(a.plate))).length
-    return { entries: inEvents.length, exits: outEvents.length, inside, unresolved }
-  }, [inEvents, outEvents, alerts, whitelistSet])
+    const unresolved = alerts.filter(
+      (a) => a.status === 'Open'
+    ).length
+
+    return {
+      entries: backendStats.entries_today,
+      exits: backendStats.exits_today,
+      inside: backendStats.vehicles_inside,
+      unresolved,
+    }
+  }, [backendStats, alerts])
 
   const filteredEvents = useMemo(() => {
     const query = search.trim().toLowerCase()
@@ -579,10 +756,26 @@ export default function App() {
     })
   }, [alerts, search, alertFilter])
 
-  function updateAlert(id: string, status: AlertStatus) {
-    setAlerts((current) => current.map((alert) => (alert.id === id ? { ...alert, status } : alert)))
-    setSelectedAlert(null)
-    showToast(`Alert ${id} marked ${status.toLowerCase()}.`)
+  async function updateAlert(id: string, status: AlertStatus) {
+    try {
+      const backendStatus =
+        status === 'Acknowledged' ? 'acknowledged' : 'resolved'
+
+      await updateSecurityAlert(Number(id), backendStatus)
+
+      setAlerts((current) =>
+        current.map((alert) =>
+          alert.id === id ? { ...alert, status } : alert
+        )
+      )
+
+      setSelectedAlert(null)
+      showToast(`Alert ${id} marked ${status.toLowerCase()}.`)
+    } catch (error) {
+      showToast(
+        error instanceof Error ? error.message : 'Failed to update alert.'
+      )
+    }
   }
 
   function exportEvents() {
@@ -597,7 +790,7 @@ export default function App() {
         event.direction,
         event.registration,
         event.authorization,
-        event.confidence.toFixed(1),
+        event.confidence?.toFixed(1) ?? 'N/A',
       ]
         .map(csvEscape)
         .join(',')
@@ -619,6 +812,18 @@ export default function App() {
 
   const liveTone = wsStatus === 'connected' ? 'green' : wsStatus === 'connecting' ? 'amber' : 'red'
   const liveLabel = wsStatus === 'connected' ? 'AI ONLINE' : wsStatus === 'connecting' ? 'CONNECTING' : 'OFFLINE'
+
+  if (authLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#03060E] text-cyan-400">
+        Checking administrator session...
+      </div>
+    )
+  }
+
+  if (!currentUser) {
+    return <Login onLogin={(user) => setCurrentUser(user)} />
+  }
 
   return (
     <div className="tactical-grid min-h-screen bg-[#03060E] text-white selection:bg-cyan-400 selection:text-slate-950">
@@ -1151,7 +1356,9 @@ export default function App() {
                         <div className="mt-0.5 font-mono text-xs text-slate-300">{event.device}</div>
                       </td>
                       <td className="px-5 py-4 font-mono text-sm font-bold text-cyan-300">
-                        {event.confidence.toFixed(1)}%
+                        {event.confidence !== undefined
+                          ? `${event.confidence.toFixed(1)}%`
+                          : 'N/A'}
                       </td>
                       <td className="px-5 py-4">
                         <StatusPill tone={event.direction === 'ENTRY' ? 'green' : event.direction === 'EXIT' ? 'cyan' : 'amber'}>
@@ -1376,22 +1583,24 @@ export default function App() {
 
             <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
               <h3 className="text-base font-extrabold text-white">OCR Confidence Breakdown</h3>
-              <p className="mt-1 text-xs text-slate-300">Recognition accuracy across {events.length} captures</p>
+              <p className="mt-1 text-xs text-slate-300">
+                Recognition confidence data from {events.filter((e) => e.confidence !== undefined).length} captures
+              </p>
               <div className="mt-7 space-y-6">
                 {[
                   {
                     label: 'High Precision (80%+)',
-                    count: events.filter((e) => e.confidence >= 80).length,
+                    count: events.filter((e) => e.confidence !== undefined && e.confidence >= 80).length,
                     color: 'bg-emerald-400',
                   },
                   {
                     label: 'Standard Precision (50–79.9%)',
-                    count: events.filter((e) => e.confidence >= 50 && e.confidence < 80).length,
+                    count: events.filter((e) => e.confidence !== undefined && e.confidence >= 50 && e.confidence < 80).length,
                     color: 'bg-cyan-400',
                   },
                   {
                     label: 'Steep Angle / Motion Blur (<50%)',
-                    count: events.filter((e) => e.confidence < 50).length,
+                    count: events.filter((e) => e.confidence !== undefined && e.confidence < 50).length,
                     color: 'bg-amber-400',
                   },
                 ].map((item) => (
@@ -1594,7 +1803,11 @@ export default function App() {
                 </div>
                 <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
                   <span className="text-xs font-bold text-slate-400">OCR Confidence</span>
-                  <div className="mt-1 font-mono font-extrabold text-cyan-300">{inspectedEvent.confidence.toFixed(1)}%</div>
+                  <div className="mt-1 font-mono font-extrabold text-cyan-300">
+                    {inspectedEvent.confidence !== undefined
+                      ? `${inspectedEvent.confidence.toFixed(1)}%`
+                      : 'Not available'}
+                  </div>
                 </div>
               </div>
 

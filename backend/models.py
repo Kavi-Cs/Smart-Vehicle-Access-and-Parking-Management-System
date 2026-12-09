@@ -88,6 +88,23 @@ class VehicleLog(Base):
         nullable=False,
     )
 
+    alert_status: Mapped[str] = mapped_column(
+    String(20),
+    nullable=False,
+    default="open",
+    server_default="open",
+    )
+
+    acknowledged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
