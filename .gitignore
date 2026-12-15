@@ -1,61 +1,81 @@
-# Python virtual environments
-.venv/
-venv/
-env/
-PH3042_Robotics_env/
-
-# Environment variables and secrets
+# ==========================================
+# Environment & Secrets (keep .env.example)
+# ==========================================
 .env
 .env.*
 !.env.example
+!**/.env.example
 
-# Python cache
+# ==========================================
+# Python, Virtual Environments & Caches
+# ==========================================
 __pycache__/
 *.py[cod]
+*$py.class
 .pytest_cache/
+.venv/
+venv/
+env/
+**/venv/
+PH3042_Robotics_env/
 
-# Operating system
-.DS_Store
+# ==========================================
+# Node / Frontend
+# ==========================================
+node_modules/
+dist/
+frontend/.vite/
+*.local
 
-# IDE
-.vscode/
-
-# Datasets
-datasets/
-
-# YOLO training runs and model weights
-runs/
-
-<<<<<<< HEAD
-# Python logs
+# ==========================================
+# Logs & Backups
+# ==========================================
 *.log
-
-# Backend backups
 backend_backup/
 *_backup/
 duplicate_events_backup.json
 
-# Node dependencies and build output
-node_modules/
-dist/
-=======
-# Ignore Python cache files
-__pycache__/
-*.pyc
-
-edge_computing/venv/
-*.pt
-
-PH3042_Robotics_env/
-venv/
-**/venv/
+# ==========================================
+# Datasets, ML Training & Edge Runtime Data
+# ==========================================
 datasets/
+runs/
 captures/
 **/phase*_output/
-**/*.MOV
-**/*.mp4
-**/*.onnx
-**/*.pt
-!**/best.pt
-node_modules/
->>>>>>> 142dae2 (Add Phase 4 real-time LPR pipeline and React dashboard integration)
+edge_computing/crops/
+edge_computing/logs/
+
+edge_computing/anpr_pro_output/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+*.bak
+edge_computing/anpr_*_output/
+
+# ==========================================
+# Heavy Model Weights & Video Files
+# (Use Git LFS or cloud storage for weights)
+# ==========================================
+*.pt
+*.onnx
+*.engine
+# Uncomment the next line ONLY if your team intentionally tracks best.pt in Git:
+# !**/best.pt
+
+*.mp4
+*.mov
+*.MOV
+*.avi
+*.mkv
+
+# ==========================================
+# OS & IDE
+# ==========================================
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+

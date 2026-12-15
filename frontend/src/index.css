@@ -2,70 +2,79 @@
 @import "./App.css";
 
 :root {
-  color-scheme: dark;
-  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  color: #f1f5f9;
-  background-color: #04070f;
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  color-scheme: light;
+  /* 2026 Light Soft Surface Palette: Soft Gray + Crisp White + Charcoal + Electric Lime */
+  --canvas-gray: #ebeff4;
+  --surface-white: #ffffff;
+  --surface-soft: #f5f7fa;
+  --surface-recessed: #e3e8ef;
+
+  --charcoal-950: #14171d;
+  --charcoal-900: #1c2028;
+  --charcoal-800: #272c36;
+  --charcoal-600: #4b5563;
+  --charcoal-500: #64748b;
+
+  --lime-500: #84cc16;
+  --lime-400: #a3e635;
+  --lime-300: #bef264;
+  --lime-100: #ecfccb;
+  --lime-50: #f4fce3;
 }
 
-* {
-  box-sizing: border-box;
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    min-width: 320px;
+    min-height: 100vh;
+    background-color: var(--canvas-gray);
+    color: var(--charcoal-950);
+    font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 17px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
 }
 
-html,
-body,
-#root {
-  margin: 0;
-  padding: 0;
-  min-width: 320px;
-  min-height: 100vh;
-  background-color: #04070f;
-  color: #f1f5f9;
+.font-mono {
+  font-variant-numeric: tabular-nums;
 }
 
-button,
-input,
-select,
-textarea {
-  font: inherit;
-}
-
-button:not(:disabled) {
-  cursor: pointer;
-}
-
-/* ==========================================================================
-   ULTRA-SLEEK CUSTOM SCROLLBARS (Replaces bulky grey Windows scrollbars)
-   ========================================================================== */
+/* Soft Gray + Lime + Charcoal Custom Scrollbars */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(56, 189, 248, 0.25) rgba(15, 23, 42, 0.4);
+  scrollbar-color: #94a3b8 #e3e8ef;
 }
 
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 9px;
+  height: 9px;
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(4, 7, 15, 0.6);
+  background: #e3e8ef;
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: #b8c2d0;
+  border: 2px solid #e3e8ef;
   border-radius: 9999px;
-  transition: background 0.2s ease;
+  transition: background-color 0.2s ease;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(34, 211, 238, 0.55);
-}
-
-/* Crisp tabular numbers for live clock, confidence % and counters */
-.font-mono {
-  font-variant-numeric: tabular-nums;
+  background: #84cc16;
 }

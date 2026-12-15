@@ -1,12 +1,9 @@
 import os
+from edge_config import EDGE_CFG, apply_thread_env
 
 # Pin native library thread pools BEFORE importing numpy/cv2/torch/onnxruntime
-# Prevents 20-thread contention between 4K HEVC decode, RTX 3050 feed, and CPU OCR
-os.environ["OMP_NUM_THREADS"] = "2"
-os.environ["MKL_NUM_THREADS"] = "2"
-os.environ["OPENBLAS_NUM_THREADS"] = "2"
-os.environ["VECLIB_MAXIMUM_THREADS"] = "2"
-os.environ["NUMEXPR_NUM_THREADS"] = "2"
+# Prevents multi-thread contention between 4K decode, GPU feed, and CPU OCR
+apply_thread_env()
 
 import argparse
 import csv
@@ -27,14 +24,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+from backend_client import BackendAPIClient
 
 import cv2
 import numpy as np
 import torch
 from ultralytics import YOLO
 
-cv2.setNumThreads(2)
-torch.set_num_threads(4)
+cv2.setNumThreads(EDGE_CFG.cv2_threads)
+torch.set_num_threads(EDGE_CFG.torch_threads)
 
 try:
     import onnxruntime as ort
@@ -60,11 +58,11 @@ except ImportError:
 # ==============================================================================
 # CONFIGURATION & SRI LANKAN DMT CONSTANTS
 # ==============================================================================
-BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_SOURCE = r"C:\Users\kavee\Downloads\numberplate_video_1\2026_11_02_16_43_IMG_0146.MOV"
-DEFAULT_VEHICLE_MODEL = "yolo11n.pt"
-DEFAULT_PLATE_MODEL = "finetune_steep_angle_final/weights/best.pt"
-DEFAULT_OUTPUT_DIR = BASE_DIR / "anpr_pro_output"
+BASE_DIR = EDGE_CFG.base_dir
+DEFAULT_SOURCE = EDGE_CFG.source
+DEFAULT_VEHICLE_MODEL = EDGE_CFG.vehicle_model
+DEFAULT_PLATE_MODEL = EDGE_CFG.plate_model
+DEFAULT_OUTPUT_DIR = EDGE_CFG.output_dir
 
 # COCO vehicle classes: car=2, motorcycle=3, bus=5, truck=7
 VEHICLE_CLASSES = [2, 3, 5, 7]
@@ -1062,6 +1060,7 @@ class ANPRStateManager:
         min_ocr_conf: float = 0.62,
         min_char_conf: float = 0.32,
         min_votes: int = 3,
+        max_votes: int = 9,
         dedup_window_sec: float = 30.0,
     ):
         self.output_dir = output_dir
@@ -1074,6 +1073,7 @@ class ANPRStateManager:
         self.min_ocr_conf = min_ocr_conf
         self.min_char_conf = min_char_conf
         self.min_votes = min_votes
+        self.max_votes = max_votes
         self.dedup_window_sec = dedup_window_sec
         self.lock = threading.RLock()
 
@@ -1083,6 +1083,8 @@ class ANPRStateManager:
         self.track_live_label: Dict[int, dict] = {}
 
         self.recent_plate_ts: Dict[str, Tuple[float, int]] = {}
+        self.track_backend_pushed: set = set()
+        self.backend_pushed_plate_ts: Dict[str, float] = {}
         self.events_history: List[dict] = []
         self.latest_plate_info: Optional[dict] = None
         self.latest_plate_jpeg: Optional[bytes] = None
@@ -1275,15 +1277,16 @@ class ANPRStateManager:
             # Already locked? Upgrade consensus & refresh dedup cache so upgraded plates never duplicate
             if tid in self.track_event_map:
                 ev = self.track_event_map[tid]
+                is_voting_done = is_finalize or (total_reads >= self.max_votes)
                 self.recent_plate_ts[clean_alnum(best_plate)] = (event_epoch, tid)
                 if (
                     ev["plate_number"] != best_plate
                     or vote_cnt > ev["votes"]
                     or final_conf > ev["ocr_conf"] + 0.01
-                    or is_finalize
+                    or is_voting_done
                 ):
                     province = ev["province"]
-                    if not province and is_finalize:
+                    if not province and is_voting_done:
                         province = self._resolve_province(best_rec, province_reader)
                     full_plate = f"{province} {best_plate}".strip() if province else best_plate
                     crop_fname = self._save_zoomed_crop(tid, best_plate, best_rec.enhanced_bgr)
@@ -1313,7 +1316,7 @@ class ANPRStateManager:
                         "total_reads": total_reads,
                         "locked": True,
                     }
-                    if is_finalize:
+                    if is_voting_done:
                         self._sync_csv()
                 return None
 
@@ -1390,6 +1393,25 @@ class ANPRStateManager:
                 return p_code
         return ""
 
+    def claim_for_backend_sync(self, tid: int, event_epoch: float, is_finalize: bool = False) -> Optional[dict]:
+        """Return the finalized, highest-accuracy event ONCE per track after voting finishes."""
+        with self.lock:
+            if tid in self.track_backend_pushed:
+                return None
+            ev = self.track_event_map.get(tid)
+            if ev is None:
+                return None
+            total_reads = self.track_total_reads.get(tid, ev.get("total_reads", 0))
+            if not is_finalize and total_reads < self.max_votes:
+                return None
+            self.track_backend_pushed.add(tid)
+            clean_key = clean_alnum(ev["plate_number"])
+            prev_ts = self.backend_pushed_plate_ts.get(clean_key)
+            if prev_ts is not None and abs(event_epoch - prev_ts) < self.dedup_window_sec:
+                return None
+            self.backend_pushed_plate_ts[clean_key] = event_epoch
+            return ev
+
     def get_live_labels(self) -> Dict[int, dict]:
         with self.lock:
             return dict(self.track_live_label)
@@ -1419,7 +1441,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Live CCTV ANPR Dashboard — 4-Point Zone &amp; Multi-Frame Voting</title>
+<title>Live CCTV ANPR Dashboard &mdash; 4-Point Zone &amp; Multi-Frame Voting</title>
 <style>
   :root {
     --bg: #080c14;
@@ -1579,7 +1601,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="topbar">
     <div class="title-wrap">
       <h1>Live CCTV ANPR Dashboard &mdash; 4-Point Road Zone &amp; Multi-Frame Voting</h1>
-      <p id="pipelineMeta">Initializing Smart 2-Stage RTX 3050 Pipeline...</p>
+      <p id="pipelineMeta">Initializing Smart 2-Stage ANPR Pipeline...</p>
     </div>
     <div class="status-pill">
       <div class="dot"></div>
@@ -1816,7 +1838,7 @@ async function refreshState() {
       const lp = data.latest_plate;
       const provHtml = lp.province ? `<span class="prov-chip">${lp.province}</span>` : '';
       document.getElementById('latestPlateText').innerHTML = `${provHtml}${lp.plate_number}`;
-      document.getElementById('latestTime').textContent = `${lp.vehicle_type} • ${lp.timestamp}`;
+      document.getElementById('latestTime').textContent = `${lp.vehicle_type} \u2022 ${lp.timestamp}`;
 
       const dirCls = lp.direction === 'ENTRY' ? 'b-entry' : 'b-exit';
       document.getElementById('latestBadges').innerHTML =
@@ -1899,10 +1921,21 @@ class SharedWebState:
             return self.latest_mjpeg_frame, self.frame_seq
 
 
-def start_web_server(web_state: SharedWebState, preferred_port: int = 8000) -> Tuple[ThreadingHTTPServer, int]:
+def start_web_server(web_state: SharedWebState, preferred_port: int = EDGE_CFG.port) -> Tuple[ThreadingHTTPServer, int]:
     class DashboardHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
+
+        def end_headers(self):
+            self.send_header("Access-Control-Allow-Origin", EDGE_CFG.cors_allow_origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+            super().end_headers()
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.end_headers()
 
         def do_POST(self):
             parsed = urlparse(self.path)
@@ -1997,7 +2030,7 @@ def start_web_server(web_state: SharedWebState, preferred_port: int = 8000) -> T
 
     for port in range(preferred_port, preferred_port + 10):
         try:
-            server = ThreadingHTTPServer(("0.0.0.0", port), DashboardHandler)
+            server = ThreadingHTTPServer((EDGE_CFG.web_host, port), DashboardHandler)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             return server, port
         except OSError:
@@ -2006,9 +2039,14 @@ def start_web_server(web_state: SharedWebState, preferred_port: int = 8000) -> T
 
 
 # ==============================================================================
-# MAIN SMART 2-STAGE RTX 3050 ANPR PIPELINE
+# MAIN SMART 2-STAGE ANPR PIPELINE
 # ==============================================================================
 def run_pipeline(args):
+    if not str(args.source).strip():
+        raise RuntimeError(
+            "Video/RTSP source is not configured. Set ANPR_SOURCE in edge_computing/.env or pass --source <path|rtsp|0>."
+        )
+
     cuda_ok = (not args.cpu) and torch.cuda.is_available()
     device = "cuda:0" if cuda_ok else "cpu"
     use_half = cuda_ok
@@ -2045,6 +2083,7 @@ def run_pipeline(args):
         min_ocr_conf=args.min_ocr_conf,
         min_char_conf=args.min_char_conf,
         min_votes=args.min_votes,
+        max_votes=args.max_votes,
         dedup_window_sec=args.dedup_window,
     )
     zone_manager = RoadZoneManager(
@@ -2053,6 +2092,11 @@ def run_pipeline(args):
         start_full_frame=args.full_frame,
     )
     web_state = SharedWebState(state_manager, zone_manager)
+    backend_client = BackendAPIClient(
+        base_url=args.backend_url,
+        api_key=args.api_key,
+        enabled=(not args.no_backend),
+    )
 
     web_server = None
     bound_port = args.port
@@ -2131,6 +2175,16 @@ def run_pipeline(args):
                             f"conf={ev['ocr_conf']*100:4.1f}% | votes={ev['votes']}/{ev['total_reads']} | "
                             f"{ev['vehicle_type']} | ocr={lat_ms:.0f}ms"
                         )
+                        if args.sync_mode == "instant":
+                            backend_client.enqueue_event(ev)
+                    if args.sync_mode == "final":
+                        ready_ev = state_manager.claim_for_backend_sync(job.track_id, job.event_epoch, is_finalize=False)
+                        if ready_ev is not None:
+                            print(
+                                f"[SYNC  ] #{ready_ev['event_id']:02d} [{ready_ev['direction']:<5s}] {ready_ev['full_plate']:<12s} | "
+                                f"conf={ready_ev['ocr_conf']*100:4.1f}% | votes={ready_ev['votes']}/{ready_ev['total_reads']} -> FastAPI"
+                            )
+                            backend_client.enqueue_event(ready_ev)
                 elif job.job_type == "FINALIZE":
                     ev = state_manager.record_vote(
                         tid=job.track_id,
@@ -2149,6 +2203,16 @@ def run_pipeline(args):
                             f"[LOCKED] #{ev['event_id']:02d} [{ev['direction']:<5s}] {ev['full_plate']:<12s} | "
                             f"conf={ev['ocr_conf']*100:4.1f}% | votes={ev['votes']}/{ev['total_reads']} | {ev['vehicle_type']}"
                         )
+                        if args.sync_mode == "instant":
+                            backend_client.enqueue_event(ev)
+                    if args.sync_mode == "final":
+                        ready_ev = state_manager.claim_for_backend_sync(job.track_id, job.event_epoch, is_finalize=True)
+                        if ready_ev is not None:
+                            print(
+                                f"[SYNC  ] #{ready_ev['event_id']:02d} [{ready_ev['direction']:<5s}] {ready_ev['full_plate']:<12s} | "
+                                f"conf={ready_ev['ocr_conf']*100:4.1f}% | votes={ready_ev['votes']}/{ready_ev['total_reads']} -> FastAPI"
+                            )
+                            backend_client.enqueue_event(ready_ev)
             except Exception as exc:
                 print(f"[WARN] OCR worker error on Track {job.track_id}: {exc}")
             finally:
@@ -2158,7 +2222,7 @@ def run_pipeline(args):
     ocr_thread.start()
 
     # --------------------------------------------------------------------------
-    # THREAD 2: SMART 2-STAGE RTX 3050 DETECTOR (960p STAGE-1 -> 4K STAGE-2)
+    # THREAD 2: SMART 2-STAGE DETECTOR (960p STAGE-1 -> 4K STAGE-2)
     # --------------------------------------------------------------------------
     def enqueue_finalize(trk: VehicleTrack, current_epoch: float, video_sec: float):
         if trk.ocr_submitted > 0:
@@ -2201,7 +2265,7 @@ def run_pipeline(args):
                 _, _, (dx1_roi, dy1_roi, dx2_roi, dy2_roi) = zone_manager.get_pixel_polygon(disp_w, disp_h)
                 roi_disp = frame_disp[dy1_roi:dy2_roi, dx1_roi:dx2_roi]
 
-                # STAGE 1: Fast 960p vehicle detection on RTX 3050 FP16 (~4ms, zero 4K CPU copy)
+                # STAGE 1: Fast 960p vehicle detection on GPU FP16 (~4ms, zero 4K CPU copy)
                 veh_preds = veh_model.predict(
                     roi_disp,
                     imgsz=args.veh_imgsz,
@@ -2510,7 +2574,7 @@ def run_pipeline(args):
                     "ocr_ms": ai_stats["ocr_ms"],
                     "ocr_queue": ocr_queue.qsize(),
                     "source_name": source_key,
-                    "device": "RTX 3050 CUDA" if cuda_ok else "CPU",
+                    "device": f"{device_name} CUDA" if cuda_ok else "CPU",
                     "status": "LIVE STREAM" if is_live else f"PLAYING 1.0x ({video_time_sec:.1f}s / {total_duration_sec:.1f}s)",
                 }
                 if not args.no_web:
@@ -2539,6 +2603,7 @@ def run_pipeline(args):
         ocr_queue.join()
         ocr_queue.put(None)
         ocr_thread.join(timeout=15.0)
+        backend_client.stop(timeout=10.0)
         state_manager._sync_csv()
 
         web_state.pipeline_stats["status"] = "COMPLETED"
@@ -2564,6 +2629,8 @@ def run_pipeline(args):
     print(f"Avg OCR Latency     : {avg_ocr_ms:.1f} ms/frame ({args.ocr_model}, 2-thread CPU)")
     print(f"Vehicles / Plates   : {state_manager.vehicles_passed} vehicles in zone | {state_manager.plates_locked} verified plates (Entry={state_manager.entry_count}, Exit={state_manager.exit_count})")
     print(f"Filtered Noise/Dups : {state_manager.rejected_low_conf} low-conf rejected | {state_manager.suppressed_dup} duplicates")
+    bs = backend_client.get_stats()
+    print(f"Backend API Sync    : {bs['sent']} sent (Auth={bs['authorized']}, Unauth={bs['unauthorized']}) | {bs['failed']} failed | {bs['url']}")
     print("-" * 86)
     for ev in state_manager.events_history:
         print(
@@ -2580,34 +2647,38 @@ def run_pipeline(args):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Real-Time Smart 2-Stage ANPR with 4-Point Road Zone & Multi-Frame Voting")
-    parser.add_argument("--source", type=str, default=DEFAULT_SOURCE, help="Video path, webcam index (0), or rtsp:// URL")
-    parser.add_argument("--vehicle-model", type=str, default=DEFAULT_VEHICLE_MODEL, help="Stage-1 vehicle YOLO weights (default yolo11n.pt)")
-    parser.add_argument("--plate-model", type=str, default=DEFAULT_PLATE_MODEL, help="Stage-2 custom plate YOLO weights")
-    parser.add_argument("--ocr-model", type=str, default=FPO_FAST_MODEL, help="fast-plate-ocr model (cct-xs-v1-global-model or cct-s-v1-global-model)")
-    parser.add_argument("--veh-imgsz", type=int, default=640, help="Vehicle detector inference size (default 640)")
-    parser.add_argument("--plate-imgsz", type=int, default=320, help="Batched plate detector inference size on 4K bumper crops (default 320)")
-    parser.add_argument("--veh-conf", type=float, default=0.35, help="Vehicle detection confidence (default 0.35)")
-    parser.add_argument("--plate-conf", type=float, default=0.40, help="Plate detection confidence (default 0.40)")
-    parser.add_argument("--min-plate-w", type=int, default=48, help="Minimum native plate width in pixels")
-    parser.add_argument("--min-plate-h", type=int, default=16, help="Minimum native plate height in pixels")
-    parser.add_argument("--min-ocr-conf", type=float, default=0.62, help="Minimum true average char_probs to vote (default 0.62)")
-    parser.add_argument("--min-char-conf", type=float, default=0.32, help="Minimum single-character probability (default 0.32)")
-    parser.add_argument("--min-votes", type=int, default=3, help="Minimum agreeing frames for live lock (default 3)")
-    parser.add_argument("--max-votes", type=int, default=9, help="Max frames sampled per vehicle for voting (default 9)")
-    parser.add_argument("--dedup-window", type=float, default=30.0, help="Duplicate suppression window in seconds")
-    parser.add_argument("--invert-direction", action="store_true", help="Flip ENTRY/EXIT direction")
-    parser.add_argument("--full-frame", action="store_true", help="Start in full-frame mode")
-    parser.add_argument("--no-province", action="store_true", help="Skip CPU province stamp reader")
-    parser.add_argument("--display-width", type=int, default=960, help="Live stream & Stage-1 width (default 960)")
-    parser.add_argument("--display-fps", type=float, default=30.0, help="Display FPS cap (default 30)")
-    parser.add_argument("--jpeg-quality", type=int, default=78, help="MJPEG quality (default 78)")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="Output directory")
-    parser.add_argument("--port", type=int, default=8000, help="Web dashboard port")
-    parser.add_argument("--loop", action="store_true", help="Loop video continuously like live CCTV")
-    parser.add_argument("--hold-dashboard", action="store_true", help="Keep dashboard alive after video ends")
-    parser.add_argument("--no-web", action="store_true", help="Disable web dashboard")
-    parser.add_argument("--show-window", action="store_true", help="Also open OpenCV desktop window")
-    parser.add_argument("--cpu", action="store_true", help="Force CPU for YOLO")
+    parser.add_argument("--source", type=str, default=EDGE_CFG.source, help="Video path, webcam index (0), or rtsp:// URL")
+    parser.add_argument("--vehicle-model", type=str, default=EDGE_CFG.vehicle_model, help="Stage-1 vehicle YOLO weights")
+    parser.add_argument("--plate-model", type=str, default=EDGE_CFG.plate_model, help="Stage-2 custom plate YOLO weights")
+    parser.add_argument("--ocr-model", type=str, default=EDGE_CFG.ocr_model, help="fast-plate-ocr model (cct-xs-v1-global-model or cct-s-v1-global-model)")
+    parser.add_argument("--veh-imgsz", type=int, default=EDGE_CFG.veh_imgsz, help="Vehicle detector inference size")
+    parser.add_argument("--plate-imgsz", type=int, default=EDGE_CFG.plate_imgsz, help="Batched plate detector inference size on 4K bumper crops")
+    parser.add_argument("--veh-conf", type=float, default=EDGE_CFG.veh_conf, help="Vehicle detection confidence")
+    parser.add_argument("--plate-conf", type=float, default=EDGE_CFG.plate_conf, help="Plate detection confidence")
+    parser.add_argument("--min-plate-w", type=int, default=EDGE_CFG.min_plate_w, help="Minimum native plate width in pixels")
+    parser.add_argument("--min-plate-h", type=int, default=EDGE_CFG.min_plate_h, help="Minimum native plate height in pixels")
+    parser.add_argument("--min-ocr-conf", type=float, default=EDGE_CFG.min_ocr_conf, help="Minimum true average char_probs to vote")
+    parser.add_argument("--min-char-conf", type=float, default=EDGE_CFG.min_char_conf, help="Minimum single-character probability")
+    parser.add_argument("--min-votes", type=int, default=EDGE_CFG.min_votes, help="Minimum agreeing frames for live lock")
+    parser.add_argument("--max-votes", type=int, default=EDGE_CFG.max_votes, help="Max frames sampled per vehicle for voting")
+    parser.add_argument("--dedup-window", type=float, default=EDGE_CFG.dedup_window, help="Duplicate suppression window in seconds")
+    parser.add_argument("--invert-direction", action="store_true", default=EDGE_CFG.invert_direction, help="Flip ENTRY/EXIT direction")
+    parser.add_argument("--full-frame", action="store_true", default=EDGE_CFG.full_frame, help="Start in full-frame mode")
+    parser.add_argument("--no-province", action="store_true", default=EDGE_CFG.no_province, help="Skip CPU province stamp reader")
+    parser.add_argument("--display-width", type=int, default=EDGE_CFG.display_width, help="Live stream & Stage-1 width")
+    parser.add_argument("--display-fps", type=float, default=EDGE_CFG.display_fps, help="Display FPS cap")
+    parser.add_argument("--jpeg-quality", type=int, default=EDGE_CFG.jpeg_quality, help="MJPEG quality")
+    parser.add_argument("--output-dir", type=Path, default=EDGE_CFG.output_dir, help="Output directory")
+    parser.add_argument("--port", type=int, default=EDGE_CFG.port, help="Edge live dashboard & stream port (keeps 8000 free for FastAPI)")
+    parser.add_argument("--backend-url", type=str, default=EDGE_CFG.backend_url, help="FastAPI backend base URL")
+    parser.add_argument("--api-key", type=str, default=EDGE_CFG.api_key, help="Camera API key (auto-loads from .env if omitted)")
+    parser.add_argument("--no-backend", action="store_true", default=EDGE_CFG.no_backend, help="Disable pushing locked events to FastAPI backend")
+    parser.add_argument("--sync-mode", choices=["final", "instant"], default=EDGE_CFG.sync_mode, help="Sync to FastAPI after voting finishes (final) or on first lock (instant)")
+    parser.add_argument("--loop", action="store_true", default=EDGE_CFG.loop, help="Loop video continuously like live CCTV")
+    parser.add_argument("--hold-dashboard", action="store_true", default=EDGE_CFG.hold_dashboard, help="Keep dashboard alive after video ends")
+    parser.add_argument("--no-web", action="store_true", default=EDGE_CFG.no_web, help="Disable web dashboard")
+    parser.add_argument("--show-window", action="store_true", default=EDGE_CFG.show_window, help="Also open OpenCV desktop window")
+    parser.add_argument("--cpu", action="store_true", default=EDGE_CFG.force_cpu, help="Force CPU for YOLO")
     return parser.parse_args()
 
 

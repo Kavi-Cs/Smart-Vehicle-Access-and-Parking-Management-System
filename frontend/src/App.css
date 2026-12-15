@@ -1,65 +1,371 @@
 /* ==========================================================================
-   SmartVehicle Ultra-Pro ANPR Command Center — Custom HUD & Surface Styles
+   2026 Modern Edge AI Dashboard — Light Soft Surface UI (Neumorphism 2.0)
+   Palette: Crisp White + Soft Gray + Deep Charcoal + Electric Lime
    ========================================================================== */
 
-/* Subtle tactical engineering grid overlay */
-.tactical-grid {
-  background-image:
-    linear-gradient(to right, rgba(34, 211, 238, 0.03) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(34, 211, 238, 0.03) 1px, transparent 1px);
-  background-size: 36px 36px;
+/* Raised White Soft-Surface Card (Light Neumorphism) */
+.neu-card {
+  background: linear-gradient(145deg, #ffffff 0%, #f7f9fc 100%);
+  border: 1px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    10px 10px 26px rgba(148, 163, 184, 0.26),
+    -8px -8px 22px rgba(255, 255, 255, 0.92),
+    inset 0 1px 0 rgba(255, 255, 255, 1);
+  transition:
+    box-shadow 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.28s ease,
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Smooth slide-in animation for new live vehicle captures */
-@keyframes captureSlideIn {
+.neu-card-hover:hover {
+  border-color: rgba(163, 230, 53, 0.75);
+  box-shadow:
+    14px 16px 34px rgba(148, 163, 184, 0.32),
+    -8px -8px 22px rgba(255, 255, 255, 0.96),
+    0 0 0 2px rgba(163, 230, 53, 0.2);
+  transform: translateY(-3px);
+}
+
+/* Vibrant Electric Lime Hero Soft-Surface Card */
+.neu-card-lime {
+  background: linear-gradient(135deg, #c6f94d 0%, #a3e635 55%, #8fd91c 100%);
+  border: 1px solid rgba(236, 252, 203, 0.9);
+  box-shadow:
+    10px 14px 30px rgba(132, 204, 22, 0.32),
+    -6px -6px 18px rgba(255, 255, 255, 0.85),
+    inset 0 1px 1px rgba(255, 255, 255, 0.7);
+  transition:
+    box-shadow 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neu-card-lime-hover:hover {
+  transform: translateY(-3px);
+  box-shadow:
+    14px 18px 36px rgba(132, 204, 22, 0.42),
+    -6px -6px 18px rgba(255, 255, 255, 0.9);
+}
+
+/* Soft Mint-Lime Tinted White Card */
+.neu-card-mint {
+  background: linear-gradient(145deg, #f6fee7 0%, #ecf9d1 100%);
+  border: 1px solid rgba(163, 230, 53, 0.45);
+  box-shadow:
+    10px 10px 24px rgba(148, 163, 184, 0.22),
+    -7px -7px 18px rgba(255, 255, 255, 0.9);
+}
+
+/* Deep Matte Charcoal Contrast Hero Card (Matches Reference Dark Widgets) */
+.neu-card-dark {
+  background: linear-gradient(145deg, #21252e 0%, #161920 100%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow:
+    12px 16px 34px rgba(15, 23, 42, 0.28),
+    -6px -6px 18px rgba(255, 255, 255, 0.75),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition:
+    box-shadow 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neu-card-dark-hover:hover {
+  transform: translateY(-3px);
+  box-shadow:
+    14px 20px 40px rgba(15, 23, 42, 0.36),
+    -6px -6px 18px rgba(255, 255, 255, 0.8),
+    0 0 0 2px rgba(163, 230, 53, 0.35);
+}
+
+/* Light Soft-Gray Carved Recessed Well (Inputs, Wells, Docks) */
+.neu-inset {
+  background: #e6ebf2;
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  box-shadow:
+    inset 5px 5px 12px rgba(148, 163, 184, 0.36),
+    inset -5px -5px 12px rgba(255, 255, 255, 0.88);
+}
+
+/* Dark Charcoal Carved Recessed Well (Inside Dark Hero Cards) */
+.neu-inset-dark {
+  background: #111318;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow:
+    inset 5px 5px 12px rgba(0, 0, 0, 0.75),
+    inset -4px -4px 10px rgba(255, 255, 255, 0.03);
+}
+
+/* Tactile Raised White Neumorphic Button */
+.neu-btn {
+  background: linear-gradient(145deg, #ffffff, #f0f4f8);
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  color: #1c2028;
+  box-shadow:
+    5px 5px 12px rgba(148, 163, 184, 0.28),
+    -4px -4px 10px rgba(255, 255, 255, 0.95);
+  transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neu-btn:hover {
+  border-color: rgba(132, 204, 22, 0.65);
+  transform: translateY(-1.5px);
+  box-shadow:
+    7px 8px 16px rgba(148, 163, 184, 0.34),
+    -4px -4px 12px rgba(255, 255, 255, 1),
+    0 0 14px rgba(163, 230, 53, 0.22);
+}
+
+.neu-btn:active {
+  transform: translateY(0px) scale(0.98);
+  box-shadow:
+    inset 4px 4px 8px rgba(148, 163, 184, 0.35),
+    inset -3px -3px 8px rgba(255, 255, 255, 0.9);
+}
+
+/* Tactile Deep Charcoal Button */
+.neu-btn-dark {
+  background: linear-gradient(145deg, #252a34, #171a21);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  box-shadow:
+    6px 6px 14px rgba(15, 23, 42, 0.28),
+    -3px -3px 10px rgba(255, 255, 255, 0.7);
+  transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neu-btn-dark:hover {
+  border-color: rgba(163, 230, 53, 0.65);
+  transform: translateY(-1.5px);
+  box-shadow:
+    8px 10px 18px rgba(15, 23, 42, 0.34),
+    0 0 18px rgba(163, 230, 53, 0.22);
+}
+
+.neu-btn-dark:active {
+  transform: translateY(0px) scale(0.98);
+}
+
+/* Electric Lime Primary Tactile Button */
+.neu-btn-lime {
+  background: linear-gradient(135deg, #c6f94d 0%, #a3e635 55%, #84cc16 100%);
+  color: #14171d;
+  border: 1px solid rgba(236, 252, 203, 0.85);
+  box-shadow:
+    6px 8px 18px rgba(132, 204, 22, 0.36),
+    -3px -3px 10px rgba(255, 255, 255, 0.85),
+    inset 0 1px 1px rgba(255, 255, 255, 0.65);
+  transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neu-btn-lime:hover {
+  filter: brightness(1.04);
+  transform: translateY(-1.5px);
+  box-shadow:
+    8px 12px 24px rgba(132, 204, 22, 0.45),
+    -3px -3px 10px rgba(255, 255, 255, 0.9);
+}
+
+.neu-btn-lime:active {
+  transform: translateY(0px) scale(0.98);
+}
+
+/* Soft Surface Icon Well */
+.neu-icon-well {
+  background: linear-gradient(145deg, #ffffff, #edf1f7);
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  box-shadow:
+    6px 6px 14px rgba(148, 163, 184, 0.28),
+    -5px -5px 12px rgba(255, 255, 255, 0.95);
+}
+
+/* 2026 Animated Top Navigation Dock & Spring Sliding Active Pill */
+.neu-nav-dock {
+  position: relative;
+  background: #e4e9f0;
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  box-shadow:
+    inset 5px 5px 12px rgba(148, 163, 184, 0.38),
+    inset -5px -5px 12px rgba(255, 255, 255, 0.92);
+}
+
+.neu-nav-slider {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 1rem;
+  background: linear-gradient(135deg, #252a34 0%, #15181f 100%);
+  box-shadow:
+    0 8px 20px rgba(20, 23, 29, 0.32),
+    0 0 0 1.5px rgba(163, 230, 53, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition:
+    transform 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.neu-nav-item {
+  position: relative;
+  z-index: 1;
+  transition:
+    color 0.25s ease,
+    transform 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 0.25s ease;
+}
+
+.neu-nav-item:hover:not(.neu-nav-item-active) {
+  transform: translateY(-2px);
+  color: #14171d;
+  background-color: rgba(255, 255, 255, 0.65);
+}
+
+.neu-nav-item:hover .neu-nav-icon {
+  transform: scale(1.16) rotate(-5deg);
+}
+
+.neu-nav-item-active .neu-nav-icon {
+  animation: navIconPop 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neu-nav-icon {
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes navIconPop {
+  0% {
+    transform: scale(0.8) rotate(-12deg);
+  }
+  55% {
+    transform: scale(1.22) rotate(5deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+/* ==================== LOGIN ANIMATED PLATE SCANNER ==================== */
+@keyframes scanLaser {
+  0% {
+    top: 8%;
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  50% {
+    top: 86%;
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    top: 8%;
+    opacity: 0;
+  }
+}
+
+@keyframes plateFloat {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+
+@keyframes plateSwapIn {
   0% {
     opacity: 0;
-    transform: translateY(-6px) scale(0.99);
+    transform: translateY(10px) scale(0.96);
+    filter: blur(4px);
   }
   100% {
     opacity: 1;
     transform: translateY(0) scale(1);
+    filter: blur(0px);
   }
 }
 
-.capture-card-enter {
-  animation: captureSlideIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+@keyframes cornerPulse {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
 }
 
-/* Subtle optical HUD scanline shimmer over live camera viewport */
-@keyframes hudScan {
+@keyframes panelFadeIn {
   0% {
-    transform: translateY(-100%);
+    opacity: 0;
+    transform: translateY(10px);
   }
   100% {
-    transform: translateY(400%);
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 
-.hud-scanline::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  height: 22%;
-  background: linear-gradient(
-    to bottom,
-    transparent,
-    rgba(34, 211, 238, 0.045),
-    transparent
-  );
-  pointer-events: none;
-  animation: hudScan 6s linear infinite;
+@keyframes limeBreath {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(163, 230, 53, 0.4);
+  }
+  50% {
+    box-shadow: 0 0 22px 4px rgba(163, 230, 53, 0.45);
+  }
+}
+
+.scan-laser-line {
+  animation: scanLaser 2.9s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.plate-float {
+  animation: plateFloat 4.2s ease-in-out infinite;
+}
+
+.plate-swap-in {
+  animation: plateSwapIn 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.corner-pulse {
+  animation: cornerPulse 2.2s ease-in-out infinite;
+}
+
+.uoc-fade-in {
+  animation: panelFadeIn 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.neu-lime-breath {
+  animation: limeBreath 2.8s ease-in-out infinite;
+}
+
+select option {
+  background-color: #ffffff;
+  color: #14171d;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .capture-card-enter,
-  .hud-scanline::after {
+  .uoc-fade-in,
+  .neu-lime-breath,
+  .scan-laser-line,
+  .plate-float,
+  .plate-swap-in,
+  .corner-pulse,
+  .neu-nav-item-active .neu-nav-icon {
     animation: none;
   }
-}
-
-/* Clean dark styling for native <select> dropdown options on Windows */
-select option {
-  background-color: #070b16;
-  color: #f1f5f9;
+  .neu-nav-slider,
+  .neu-card,
+  .neu-btn,
+  .neu-btn-lime,
+  .neu-btn-dark {
+    transition: none;
+  }
 }

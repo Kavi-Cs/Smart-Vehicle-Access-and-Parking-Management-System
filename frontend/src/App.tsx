@@ -1,17 +1,21 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
   Bell,
+  Building2,
   Camera,
   CarFront,
   Check,
   CheckCircle2,
+  ChevronRight,
   Clock3,
+  Cpu,
   Download,
   Eye,
+  Gauge,
   LayoutDashboard,
   Lock,
   LogIn,
@@ -19,14 +23,12 @@ import {
   Maximize2,
   Minimize2,
   Plus,
-  Radio,
+  RefreshCw,
   Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
-  Trash2,
   Unlock,
   Volume2,
   VolumeX,
@@ -35,31 +37,55 @@ import {
   X,
 } from 'lucide-react'
 
+import { APP_CONFIG } from './config'
 import Login from './components/Login'
 import {
   getCurrentUser,
   getToken,
   clearToken,
   getVehicleEvents,
+  getVehicleHistory,
   getSecurityAlerts,
   getDashboardStats,
+  getOccupancy,
+  getVehicles,
+  getPendingVehicles,
+  registerVehicle,
+  updateVehicleApproval,
   updateSecurityAlert,
 } from './services/api'
 
-const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/$/, '') || 'http://localhost:8000'
-const WS_URL =
-  (import.meta.env.VITE_WS_URL as string | undefined) ||
-  `${API_BASE.replace(/^http/, 'ws')}/ws`
-const WHITELIST_STORAGE_KEY = 'smartvehicle_custom_whitelist_v1'
+// ============================================================================
+// CENTRALIZED CONFIGURATION (Single Source of Truth: src/config.ts)
+// ============================================================================
+const DEFAULT_API_BASE = APP_CONFIG.apiBaseUrl
+const DEFAULT_EDGE_BASE = APP_CONFIG.edgeBaseUrl
+const EDGE_VIDEO_URL = APP_CONFIG.edgeVideoUrl
+const POLL_INTERVAL_MS = APP_CONFIG.pollIntervalMs
+const INSTITUTION_NAME = APP_CONFIG.institutionName
+const INSTITUTION_NAME_SI = APP_CONFIG.institutionNameLocal
+const INSTITUTION_UNIT = APP_CONFIG.institutionUnit
+const MODEL_STACK_LABEL = APP_CONFIG.modelStackLabel
+const CAMERA_GATES = APP_CONFIG.cameraGates
+const DEFAULT_CAMERA_ID = CAMERA_GATES[0]?.id || 'CAM-01'
+
+const EDGE_URL_STORAGE_KEY = 'uoc_edge_stream_url_v3'
 
 type Direction = 'ENTRY' | 'EXIT' | 'UNKNOWN'
 type AlertStatus = 'Open' | 'Acknowledged' | 'Resolved'
-type PageId = 'Overview' | 'Vehicle Events' | 'Security Alerts' | 'Vehicle History' | 'Analytics' | 'Settings'
+type PageId =
+  | 'Overview'
+  | 'Vehicle Events'
+  | 'Security Alerts'
+  | 'Vehicle History'
+  | 'Analytics'
+  | 'Settings'
 
 type VehicleEvent = {
   id: string
   plate: string
   time: string
+  shortTime: string
   camera: string
   device: string
   confidence?: number
@@ -79,34 +105,108 @@ type SecurityAlert = {
   status: AlertStatus
 }
 
-type WhitelistEntry = {
-  plate: string
-  owner: string
-  role: string
-  addedAt: string
+type BackendVehicle = {
+  id: number
+  registration_number: string
+  vehicle_type: string
+  approval_status: 'pending' | 'approved' | 'rejected'
+}
+
+type OccupancyVehicle = {
+  vehicle_id: number | null
+  registration_number: string
+  vehicle_type: string
+  approval_status: string
+  authorized: boolean
+  last_event: string
+  last_event_time: string
+}
+
+type OccupancyResponse = {
+  vehicles_inside: number
+  authorized_vehicles_inside: number
+  unauthorized_vehicles_inside: number
+  vehicles: OccupancyVehicle[]
+}
+
+type EdgeTelemetry = {
+  video_fps: number
+  ai_fps: number
+  ocr_ms: number
+  ocr_queue: number
+  source_name: string
+  device: string
+  status: string
+  zone_mode: string
 }
 
 type WsStatus = 'connecting' | 'connected' | 'disconnected'
 
-const DEFAULT_WHITELIST: WhitelistEntry[] = [
-  { plate: 'CAB 6789', owner: 'Eng. Faculty Fleet', role: 'Faculty Staff', addedAt: 'System Default' },
-  { plate: 'WP CAA 1234', owner: 'Admin Directorate', role: 'Administration', addedAt: 'System Default' },
-  { plate: '65 SRI 1234', owner: 'University Pool', role: 'Official Vehicle', addedAt: 'System Default' },
-]
+type BoolLookup = Record<string, boolean>
+type StringLookup = Record<string, string>
+type NumberLookup = Record<string, number>
+type EventLookup = Record<string, VehicleEvent>
+type NavButtonLookup = Record<string, HTMLButtonElement | null>
 
 const navigation: { label: PageId; shortLabel: string; icon: typeof LayoutDashboard }[] = [
-  { label: 'Overview', shortLabel: 'Live Console', icon: LayoutDashboard },
-  { label: 'Vehicle Events', shortLabel: 'Event Log', icon: CarFront },
+  { label: 'Overview', shortLabel: 'Gate Console', icon: LayoutDashboard },
+  { label: 'Vehicle Events', shortLabel: 'Event Ledger', icon: CarFront },
   { label: 'Security Alerts', shortLabel: 'Alerts', icon: ShieldAlert },
-  { label: 'Vehicle History', shortLabel: 'Plate Search', icon: Clock3 },
+  { label: 'Vehicle History', shortLabel: 'Plate Audit', icon: Clock3 },
   { label: 'Analytics', shortLabel: 'Analytics', icon: Activity },
-  { label: 'Settings', shortLabel: 'Whitelist', icon: Settings },
+  { label: 'Settings', shortLabel: 'Fleet & Config', icon: Settings },
 ]
 
 let sharedAudioCtx: AudioContext | null = null
 
 function normalizePlate(plate: string): string {
-  return plate.replace(/[\s\-]/g, '').toUpperCase()
+  return plate.replace(/[\s-]/g, '').toUpperCase()
+}
+
+function parseEdgeDirection(raw: unknown): Direction {
+  const d = String(raw ?? '').toUpperCase()
+  if (d.includes('IN') || d.includes('ENTRY')) return 'ENTRY'
+  if (d.includes('OUT') || d.includes('EXIT')) return 'EXIT'
+  return 'UNKNOWN'
+}
+
+function formatEdgeTimes(rawTs: unknown): { time: string; shortTime: string } {
+  const str = String(rawTs ?? '').trim()
+  if (str) {
+    const parsed = new Date(str)
+    if (!Number.isNaN(parsed.getTime())) {
+      const time = parsed.toLocaleString('en-GB', {
+        timeZone: 'Asia/Colombo',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      })
+      const shortTime = parsed.toLocaleTimeString('en-GB', {
+        timeZone: 'Asia/Colombo',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      })
+      return { time, shortTime }
+    }
+    return {
+      time: str,
+      shortTime: str.length >= 8 ? str.slice(-8) : str,
+    }
+  }
+  const nowShort = new Date().toLocaleTimeString('en-GB', {
+    timeZone: 'Asia/Colombo',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
+  return { time: nowShort, shortTime: nowShort }
 }
 
 function csvEscape(value: string | number): string {
@@ -119,58 +219,59 @@ function playAlertChime() {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-    if (!sharedAudioCtx) {
-      sharedAudioCtx = new AudioCtx()
-    }
-    if (sharedAudioCtx.state === 'suspended') {
-      sharedAudioCtx.resume().catch(() => {})
-    }
+    if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx()
+    if (sharedAudioCtx.state === 'suspended') sharedAudioCtx.resume().catch(() => {})
     const ctx = sharedAudioCtx
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
-    osc.type = 'sine'
-    osc.frequency.setValueAtTime(880, ctx.currentTime)
-    osc.frequency.exponentialRampToValueAtTime(587.33, ctx.currentTime + 0.18)
+    osc.type = 'triangle'
+    osc.frequency.setValueAtTime(784, ctx.currentTime)
+    osc.frequency.exponentialRampToValueAtTime(523.25, ctx.currentTime + 0.2)
     gain.gain.setValueAtTime(0.08, ctx.currentTime)
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.24)
     osc.connect(gain)
     gain.connect(ctx.destination)
     osc.start()
-    osc.stop(ctx.currentTime + 0.23)
+    osc.stop(ctx.currentTime + 0.25)
   } catch {
-    // Ignore autoplay restriction
+    // ignore autoplay restriction
   }
 }
 
+/** Crisp Light Soft-Surface Status Pill (White + Soft Gray + Charcoal + Electric Lime) */
 function StatusPill({
   children,
-  tone = 'neutral',
+  tone = 'gray',
   pulse = false,
 }: {
   children: React.ReactNode
-  tone?: 'neutral' | 'green' | 'red' | 'amber' | 'cyan'
+  tone?: 'lime' | 'solid-lime' | 'gray' | 'dark'
   pulse?: boolean
 }) {
   const styles = {
-    neutral: 'bg-slate-800 text-slate-200 border-slate-600/70',
-    green: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40 shadow-[0_0_16px_-2px_rgba(16,185,129,0.45)]',
-    red: 'bg-rose-500/20 text-rose-200 border-rose-400/50 shadow-[0_0_16px_-2px_rgba(244,63,94,0.5)]',
-    amber: 'bg-amber-500/15 text-amber-200 border-amber-400/40',
-    cyan: 'bg-cyan-500/15 text-cyan-200 border-cyan-400/40 shadow-[0_0_16px_-2px_rgba(34,211,238,0.4)]',
+    lime: 'bg-[#ECFCCB] text-[#365314] border-[#A3E635] shadow-sm',
+    'solid-lime':
+      'bg-[#A3E635] text-[#14171D] border-[#84CC16] shadow-[0_4px_14px_rgba(132,204,22,0.35)]',
+    gray: 'bg-[#F1F5F9] text-[#334155] border-[#CBD5E1]',
+    dark: 'bg-[#171A21] text-[#F8FAFC] border-[#334155] shadow-sm',
   }
   const dotColors = {
-    neutral: 'bg-slate-300',
-    green: 'bg-emerald-400',
-    red: 'bg-rose-400',
-    amber: 'bg-amber-400',
-    cyan: 'bg-cyan-400',
+    lime: 'bg-[#65A30D]',
+    'solid-lime': 'bg-[#14171D]',
+    gray: 'bg-[#64748B]',
+    dark: 'bg-[#A3E635]',
   }
+
   return (
-    <span className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-bold uppercase tracking-wider ${styles[tone]}`}>
+    <span
+      className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-sm font-extrabold uppercase tracking-wider ${styles[tone]}`}
+    >
       {pulse && (
-        <span className="relative flex h-2 w-2">
-          <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-80 ${dotColors[tone]}`} />
-          <span className={`relative inline-flex h-2 w-2 rounded-full ${dotColors[tone]}`} />
+        <span className="relative flex h-2.5 w-2.5">
+          <span
+            className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-80 ${dotColors[tone]}`}
+          />
+          <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ${dotColors[tone]}`} />
         </span>
       )}
       {children}
@@ -178,112 +279,165 @@ function StatusPill({
   )
 }
 
-/** High-Visibility Sri Lankan Embossed License Plate */
+/** High-Contrast Sculpted Sri Lankan License Plate */
 function SriLankanPlate({ plate, size = 'md' }: { plate: string; size?: 'sm' | 'md' | 'lg' }) {
   const clean = (plate || 'UNKNOWN').toUpperCase()
-  const isVintage = clean.includes('SRI')
 
   const sizing = {
-    sm: 'px-2.5 py-1 text-sm rounded-md',
-    md: 'px-3.5 py-1.5 text-lg rounded-lg',
-    lg: 'px-5 py-2 text-2xl rounded-xl',
+    sm: 'px-3.5 py-1.5 text-base rounded-xl gap-2.5',
+    md: 'px-4 py-2 text-xl rounded-xl gap-3',
+    lg: 'px-5 py-3 text-3xl rounded-2xl gap-3.5',
   }[size]
 
   return (
     <div
-      className={`inline-flex items-center gap-2 border-2 border-slate-300 bg-gradient-to-b from-white via-slate-50 to-slate-200 font-mono font-black tracking-wider text-slate-950 shadow-[0_4px_14px_rgba(0,0,0,0.55),inset_0_1px_0_#ffffff] ${sizing}`}
+      className={`inline-flex items-center border-2 border-[#14171D] bg-white font-mono font-black tracking-wider text-[#14171D] shadow-[0_6px_14px_rgba(15,23,42,0.14)] ${sizing}`}
     >
-      <span className="flex flex-col items-center justify-center border-r-2 border-slate-300 pr-2 text-[9px] font-black leading-none text-slate-700">
+      <span className="flex flex-col items-center justify-center border-r-2 border-[#CBD5E1] pr-2.5 text-xs font-black leading-none text-[#1C2028]">
         <span>LK</span>
-        <span className={`mt-1 h-1.5 w-3 rounded-[1px] ${isVintage ? 'bg-amber-500' : 'bg-cyan-600'}`} />
+        <span className="mt-1 h-1.5 w-4 rounded-full bg-[#84CC16]" />
       </span>
-      <span className="tracking-[0.08em]">{clean}</span>
+      <span className="tracking-[0.06em]">{clean}</span>
     </div>
   )
 }
 
-function PlateThumbnail({ src, alt, size = 'md' }: { src?: string | null; alt: string; size?: 'sm' | 'md' | 'lg' }) {
-  const dims =
-    size === 'sm'
-      ? 'h-12 w-20'
-      : size === 'lg'
-        ? 'h-32 w-56'
-        : 'h-16 w-28'
+function PlateThumbnail({
+  src,
+  alt,
+  size = 'md',
+  darkFrame = false,
+}: {
+  src?: string | null
+  alt: string
+  size?: 'sm' | 'md' | 'lg' | 'xl'
+  darkFrame?: boolean
+}) {
+  const dims = {
+    sm: 'h-14 w-32',
+    md: 'h-20 w-44',
+    lg: 'h-28 w-56',
+    xl: 'h-44 w-88',
+  }[size]
 
   if (!src) {
     return (
-      <div className={`flex ${dims} shrink-0 items-center justify-center rounded-xl border border-white/15 bg-slate-950 text-slate-500`}>
-        <CarFront size={size === 'lg' ? 36 : 22} />
+      <div
+        className={`${
+          darkFrame ? 'neu-inset-dark text-[#64748B]' : 'neu-inset text-[#94A3B8]'
+        } flex ${dims} shrink-0 items-center justify-center rounded-2xl`}
+      >
+        <CarFront size={size === 'xl' ? 46 : 30} />
       </div>
     )
   }
+
   return (
-    <div className={`group relative ${dims} shrink-0 overflow-hidden rounded-xl border border-white/20 bg-black shadow-md`}>
-      <img src={src} alt={alt} className="h-full w-full object-cover transition duration-300 group-hover:scale-105" />
+    <div
+      className={`group relative ${dims} shrink-0 overflow-hidden rounded-2xl border-2 ${
+        darkFrame
+          ? 'border-[#A3E635]/45 bg-[#0F1218]'
+          : 'border-[#CBD5E1] bg-[#14171D] shadow-md'
+      }`}
+    >
+      <img
+        src={src}
+        alt={alt}
+        className="h-full w-full object-contain p-1.5 transition duration-300 group-hover:scale-105"
+      />
     </div>
   )
 }
 
-/** High-Impact Luminous KPI Card */
-function HeroMetricCard({
+/** 2026 Colorful Soft Surface KPI Card (Lime / Mint / White / Charcoal Rhythm) */
+function MetricTile({
   label,
   value,
   sublabel,
   icon: Icon,
-  theme,
+  variant,
+  onClick,
 }: {
   label: string
   value: string
   sublabel: string
   icon: typeof CarFront
-  theme: 'cyan' | 'emerald' | 'sky' | 'rose'
+  variant: 'lime' | 'mint' | 'white' | 'dark'
+  onClick?: () => void
 }) {
   const styles = {
-    cyan: {
-      card: 'border-cyan-400/30 bg-gradient-to-br from-cyan-500/15 via-[#0B1222] to-[#080D19] shadow-[0_10px_30px_-10px_rgba(34,211,238,0.25)]',
-      icon: 'bg-cyan-400/20 text-cyan-300 border-cyan-400/40',
-      number: 'text-white drop-shadow-[0_0_18px_rgba(34,211,238,0.35)]',
-      accentLine: 'from-cyan-400 to-transparent',
+    lime: {
+      card: 'neu-card-lime neu-card-lime-hover',
+      label: 'text-[#1A2E05]/80',
+      value: 'text-[#14171D]',
+      sub: 'text-[#1A2E05]/85',
+      iconWrap: 'bg-[#14171D] text-[#A3E635] shadow-md',
     },
-    emerald: {
-      card: 'border-emerald-400/30 bg-gradient-to-br from-emerald-500/15 via-[#0B1222] to-[#080D19] shadow-[0_10px_30px_-10px_rgba(16,185,129,0.25)]',
-      icon: 'bg-emerald-400/20 text-emerald-300 border-emerald-400/40',
-      number: 'text-emerald-200 drop-shadow-[0_0_18px_rgba(16,185,129,0.35)]',
-      accentLine: 'from-emerald-400 to-transparent',
+    mint: {
+      card: 'neu-card-mint neu-card-hover',
+      label: 'text-[#3F6212]',
+      value: 'text-[#14171D]',
+      sub: 'text-[#4D7C0F]',
+      iconWrap: 'bg-[#A3E635] text-[#14171D] shadow-md',
     },
-    sky: {
-      card: 'border-sky-400/30 bg-gradient-to-br from-sky-500/15 via-[#0B1222] to-[#080D19] shadow-[0_10px_30px_-10px_rgba(56,189,248,0.25)]',
-      icon: 'bg-sky-400/20 text-sky-300 border-sky-400/40',
-      number: 'text-sky-200 drop-shadow-[0_0_18px_rgba(56,189,248,0.35)]',
-      accentLine: 'from-sky-400 to-transparent',
+    white: {
+      card: 'neu-card neu-card-hover',
+      label: 'text-[#64748B]',
+      value: 'text-[#14171D]',
+      sub: 'text-[#64748B]',
+      iconWrap: 'neu-icon-well text-[#14171D]',
     },
-    rose: {
-      card: 'border-rose-400/35 bg-gradient-to-br from-rose-500/20 via-[#0B1222] to-[#080D19] shadow-[0_10px_30px_-10px_rgba(244,63,94,0.3)]',
-      icon: 'bg-rose-500/20 text-rose-300 border-rose-400/40',
-      number: 'text-rose-200 drop-shadow-[0_0_18px_rgba(244,63,94,0.4)]',
-      accentLine: 'from-rose-400 to-transparent',
+    dark: {
+      card: 'neu-card-dark neu-card-dark-hover',
+      label: 'text-[#CBD5E1]',
+      value: 'text-[#A3E635]',
+      sub: 'text-[#94A3B8]',
+      iconWrap: 'bg-[#A3E635]/15 border border-[#A3E635]/45 text-[#A3E635]',
     },
-  }[theme]
+  }[variant]
 
   return (
-    <div className={`relative overflow-hidden rounded-2xl border p-5 transition-transform duration-200 hover:-translate-y-0.5 ${styles.card}`}>
-      <div className={`absolute inset-x-0 top-0 h-[3px] bg-gradient-to-r ${styles.accentLine}`} />
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="text-xs font-extrabold uppercase tracking-wider text-slate-300">{label}</p>
-          <div className={`mt-2 font-mono text-4xl font-black tracking-tight sm:text-5xl ${styles.number}`}>
+    <div
+      onClick={onClick}
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                onClick()
+              }
+            }
+          : undefined
+      }
+      className={`${styles.card} uoc-fade-in flex items-center justify-between gap-4 rounded-3xl px-6 py-5 ${
+        onClick ? 'cursor-pointer' : ''
+      }`}
+    >
+      <div className="min-w-0">
+        <p className={`text-sm font-extrabold uppercase tracking-[0.12em] sm:text-base ${styles.label}`}>
+          {label}
+        </p>
+        <div className="mt-2 flex flex-wrap items-baseline gap-3">
+          <span className={`font-mono text-5xl font-black tracking-tight ${styles.value}`}>
             {value}
-          </div>
-          <p className="mt-2 text-xs font-medium text-slate-300/80">{sublabel}</p>
+          </span>
+          <span className={`truncate text-sm font-bold sm:text-base ${styles.sub}`}>
+            {sublabel}
+          </span>
         </div>
-        <div className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${styles.icon}`}>
-          <Icon size={24} strokeWidth={2.2} />
-        </div>
+      </div>
+      <div
+        className={`flex h-15 w-15 shrink-0 items-center justify-center rounded-2xl ${styles.iconWrap}`}
+      >
+        <Icon size={28} strokeWidth={2.3} />
       </div>
     </div>
   )
 }
 
+/** Spacious, High-Legibility Capture Row Card on Crisp White Surface */
 function CaptureRowCard({
   event,
   onSelect,
@@ -292,57 +446,106 @@ function CaptureRowCard({
   onSelect: (ev: VehicleEvent) => void
 }) {
   const isReg = event.registration === 'Registered'
+
   return (
     <button
       type="button"
       onClick={() => onSelect(event)}
-      className="capture-card-enter group flex w-full items-center gap-4 border-b border-white/[0.08] px-4 py-3.5 text-left transition hover:bg-white/[0.06] last:border-b-0"
+      className="group flex w-full flex-wrap items-center gap-4 border-b border-[#E2E8F0] px-5 py-4.5 text-left transition duration-200 hover:bg-[#F4FCE3]/85 last:border-b-0 sm:flex-nowrap"
     >
       <PlateThumbnail src={event.crop_image} alt={event.plate} size="md" />
-      <div className="min-w-0 flex-1">
+
+      <div className="min-w-0 flex-1 space-y-2.5">
         <SriLankanPlate plate={event.plate} size="md" />
-        <div className="mt-2 flex flex-wrap items-center gap-2.5 text-xs font-semibold text-slate-300">
-          <span className="inline-flex items-center gap-1 font-mono text-white">
-            <Clock3 size={13} className="text-cyan-400" /> {event.time}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-base font-semibold text-[#64748B]">
+          <span className="inline-flex items-center gap-1.5 font-mono font-extrabold text-[#14171D]">
+            <Clock3 size={16} className="text-[#65A30D]" />
+            {event.shortTime}
           </span>
-          <span className="text-slate-600">•</span>
-          <span>{event.camera}</span>
-          <span className="text-slate-600">•</span>
+          <span className="text-[#CBD5E1]">|</span>
+          <span className="truncate text-[#334155]">{event.camera}</span>
           {event.confidence !== undefined && (
-            <span className={`font-mono ${event.confidence >= 70 ? 'text-emerald-300' : 'text-amber-300'}`}>
-              {event.confidence.toFixed(0)}% conf
-            </span>
+            <>
+              <span className="text-[#CBD5E1]">|</span>
+              <span className="rounded-md bg-[#ECFCCB] px-2 py-0.5 font-mono text-sm font-black text-[#365314]">
+                {event.confidence.toFixed(1)}% OCR
+              </span>
+            </>
           )}
         </div>
       </div>
-      <div className="flex flex-col items-end gap-2">
-        <StatusPill tone={isReg ? 'green' : 'red'}>{isReg ? 'Authorized' : 'Alert'}</StatusPill>
-        <span className="text-xs font-semibold text-cyan-300 opacity-0 transition group-hover:opacity-100">
-          Inspect →
+
+      <div className="flex shrink-0 flex-col items-end gap-2.5">
+        <StatusPill tone={isReg ? 'lime' : 'dark'}>
+          {isReg ? 'Authorized' : 'Alert'}
+        </StatusPill>
+        <span className="inline-flex items-center gap-1 text-base font-extrabold text-[#4D7C0F] transition group-hover:translate-x-0.5 group-hover:text-[#14171D]">
+          Inspect <ChevronRight size={18} />
         </span>
       </div>
     </button>
   )
 }
 
+// ============================================================================
+// LIVE EDGE + BACKEND FEED HOOK (PLAIN-OBJECT LOOKUPS, ZERO NESTED GENERICS)
+// ============================================================================
 function useLiveVehicleFeed(
   soundEnabled: boolean,
-  whitelistSet: Set<string>,
-  enabled: boolean
+  whitelistLookup: BoolLookup,
+  enabled: boolean,
+  edgeBaseUrl: string
 ) {
   const [events, setEvents] = useState<VehicleEvent[]>([])
   const [alerts, setAlerts] = useState<SecurityAlert[]>([])
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting')
   const [streamKey, setStreamKey] = useState(0)
-  const wsRef = useRef<WebSocket | null>(null)
-  const reconnectTimeoutRef = useRef<number | null>(null)
-  const alertCounterRef = useRef(300)
-  const seenIdsRef = useRef<Set<string>>(new Set())
+  const [edgeTelemetry, setEdgeTelemetry] = useState<EdgeTelemetry | null>(null)
+
+  const seenIdsRef = useRef<BoolLookup>({})
+  const initializedRef = useRef(false)
   const soundRef = useRef(soundEnabled)
-  const whitelistRef = useRef(whitelistSet)
+  const whitelistRef = useRef<BoolLookup>(whitelistLookup)
+  const cropDictRef = useRef<StringLookup>({})
+  const confDictRef = useRef<NumberLookup>({})
+  const edgeEventsDictRef = useRef<EventLookup>({})
+  const latestPlateRef = useRef<VehicleEvent | null>(null)
+  const backendEventsRef = useRef<VehicleEvent[]>([])
+  const deviceRef = useRef<string>('Edge AI Node')
 
   soundRef.current = soundEnabled
-  whitelistRef.current = whitelistSet
+  whitelistRef.current = whitelistLookup
+
+  const mergeAndPublishEvents = useCallback((backendList: VehicleEvent[]) => {
+    const safeBackend = Array.isArray(backendList) ? backendList : []
+    const existingIds: BoolLookup = {}
+    const existingPlates: BoolLookup = {}
+
+    for (const item of safeBackend) {
+      existingIds[item.id] = true
+      existingPlates[normalizePlate(item.plate)] = true
+    }
+
+    const merged: VehicleEvent[] = [...safeBackend]
+    const edgeDict = edgeEventsDictRef.current || {}
+
+    for (const [k, ev] of Object.entries(edgeDict)) {
+      const normPlate = normalizePlate(ev.plate)
+      if (!existingIds[k] && !existingPlates[normPlate]) {
+        existingIds[k] = true
+        merged.unshift(ev)
+      }
+    }
+
+    if (latestPlateRef.current) {
+      const lp = latestPlateRef.current
+      if (!existingIds[lp.id] && !existingPlates[normalizePlate(lp.plate)]) {
+        merged.unshift(lp)
+      }
+    }
+
+    setEvents(merged.slice(0, 500))
+  }, [])
 
   useEffect(() => {
     if (!enabled) {
@@ -351,133 +554,216 @@ function useLiveVehicleFeed(
     }
 
     let cancelled = false
+    const cleanEdgeBase = edgeBaseUrl.replace(/\/$/, '')
 
-    function buildAlert(payload: VehicleEvent): SecurityAlert {
-      alertCounterRef.current += 1
-      return {
-        id: `ALT-${alertCounterRef.current}`,
-        title: 'Unregistered vehicle detected',
-        description: `${payload.plate} · ${payload.camera} · ${payload.direction}`,
-        plate: payload.plate,
-        time: payload.time,
-        severity: 'High',
-        status: 'Open',
-      }
-    }
-
-    function ingestEvent(payload: VehicleEvent) {
-      if (!payload?.id || seenIdsRef.current.has(payload.id)) return
-      seenIdsRef.current.add(payload.id)
-
-      setEvents((current) => [payload, ...current].slice(0, 500))
-
-      const isWhitelisted = whitelistRef.current.has(normalizePlate(payload.plate))
-      if (payload.registration === 'Not Registered' && !isWhitelisted) {
-        if (soundRef.current) playAlertChime()
-        const newAlert = buildAlert(payload)
-        setAlerts((current) => [newAlert, ...current].slice(0, 120))
-      }
-    }
-
-    async function loadHistory() {
+    async function pollEdgeState() {
       try {
-        const history = await getVehicleEvents()
-
+        const res = await fetch(`${cleanEdgeBase}/api/state`, { cache: 'no-store' })
+        if (!res.ok) throw new Error('Edge offline')
+        const edgeData = await res.json()
         if (cancelled) return
 
-        const mappedEvents: VehicleEvent[] = history.map((log: {
-          id: number
-          registration_number: string
-          direction: string
-          camera_id: string
-          authorized: boolean
-          timestamp: string
-          vehicle_id: number | null
-        }) => ({
-          id: String(log.id),
-          plate: log.registration_number,
-          time: new Date(log.timestamp).toLocaleString('en-GB', {
-            timeZone: 'Asia/Colombo',
-            day: '2-digit',
-            month: '2-digit',
-            year: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: false,
-          }),
-          camera: log.camera_id,
-          device: 'Backend',
-          direction: log.direction.toUpperCase() as Direction,
-          registration: log.vehicle_id !== null ? 'Registered' : 'Not Registered',
-          authorization: log.authorized ? 'Authorized' : 'Unauthorized',
-        }))
+        const dev = String(edgeData.pipeline?.device || deviceRef.current || 'Edge AI Node')
+        if (edgeData.pipeline) {
+          deviceRef.current = dev
+          setEdgeTelemetry({
+            video_fps: Number(edgeData.pipeline.video_fps || 0),
+            ai_fps: Number(edgeData.pipeline.ai_fps || 0),
+            ocr_ms: Number(edgeData.pipeline.ocr_ms || 0),
+            ocr_queue: Number(edgeData.pipeline.ocr_queue || 0),
+            source_name: String(edgeData.pipeline.source_name || ''),
+            device: dev,
+            status: String(edgeData.pipeline.status || 'ONLINE'),
+            zone_mode: String(edgeData.zone?.mode || 'POLYGON'),
+          })
+        }
 
-        const uniqueHistory = mappedEvents.filter(
-          (event) => !seenIdsRef.current.has(event.id)
+        if (Array.isArray(edgeData.recent_events)) {
+          for (const item of edgeData.recent_events) {
+            const rawPlate = String(item.plate_number || item.full_plate || '')
+            const normMain = normalizePlate(rawPlate)
+            const normFull = normalizePlate(String(item.full_plate || ''))
+            if (item.crop_path) {
+              const cropUrl = `${cleanEdgeBase}/crops/${item.crop_path}`
+              if (normMain) cropDictRef.current[normMain] = cropUrl
+              if (normFull) cropDictRef.current[normFull] = cropUrl
+            }
+            if (typeof item.ocr_conf === 'number') {
+              if (normMain) confDictRef.current[normMain] = item.ocr_conf * 100
+              if (normFull) confDictRef.current[normFull] = item.ocr_conf * 100
+            }
+
+            const pv = rawPlate.trim()
+            if (pv && pv.toUpperCase() !== 'UNKNOWN') {
+              const dir = parseEdgeDirection(item.direction ?? item.dir)
+              const eid = String(
+                item.id ||
+                  (item.track_id
+                    ? `edge-t${item.track_id}-${pv}`
+                    : `edge-${pv}-${item.timestamp || ''}`)
+              )
+              const { time, shortTime } = formatEdgeTimes(item.timestamp)
+              const isAuth = Boolean(item.authorized)
+              edgeEventsDictRef.current[eid] = {
+                id: eid,
+                plate: pv,
+                time,
+                shortTime,
+                camera: String(item.camera_id || item.camera || DEFAULT_CAMERA_ID),
+                device: dev,
+                confidence: typeof item.ocr_conf === 'number' ? item.ocr_conf * 100 : undefined,
+                direction: dir,
+                registration: isAuth ? 'Registered' : 'Not Registered',
+                authorization: isAuth ? 'Authorized' : 'Unauthorized',
+                crop_image: item.crop_path
+                  ? `${cleanEdgeBase}/crops/${String(item.crop_path)}`
+                  : cropDictRef.current[normalizePlate(pv)] ?? null,
+              }
+            }
+          }
+        }
+
+        if (edgeData.latest_plate && typeof edgeData.latest_plate === 'object') {
+          const lp = edgeData.latest_plate as Record<string, unknown>
+          const lpPlate = String(lp.plate_number || lp.full_plate || '').trim()
+          if (lpPlate && lpPlate.toUpperCase() !== 'UNKNOWN') {
+            const dir = parseEdgeDirection(lp.direction ?? lp.dir)
+            const { time, shortTime } = formatEdgeTimes(lp.timestamp)
+            const isAuth = Boolean(lp.authorized)
+            latestPlateRef.current = {
+              id: `latest-${lpPlate}-${time}`,
+              plate: lpPlate,
+              time,
+              shortTime,
+              camera: String(lp.camera_id || lp.camera || DEFAULT_CAMERA_ID),
+              device: dev,
+              confidence: typeof lp.ocr_conf === 'number' ? lp.ocr_conf * 100 : undefined,
+              direction: dir,
+              registration: isAuth ? 'Registered' : 'Not Registered',
+              authorization: isAuth ? 'Authorized' : 'Unauthorized',
+              crop_image: lp.crop_path
+                ? `${cleanEdgeBase}/crops/${String(lp.crop_path)}`
+                : cropDictRef.current[normalizePlate(lpPlate)] ?? null,
+            }
+          }
+        }
+
+        setWsStatus((prev) => {
+          if (prev !== 'connected') setStreamKey((k) => k + 1)
+          return 'connected'
+        })
+
+        mergeAndPublishEvents(backendEventsRef.current)
+      } catch {
+        if (!cancelled) {
+          setWsStatus('disconnected')
+          setEdgeTelemetry(null)
+        }
+      }
+    }
+
+    async function pollBackendEvents() {
+      try {
+        const history = await getVehicleEvents()
+        if (cancelled) return
+
+        let hasNewUnauthorized = false
+        const rawHistory = Array.isArray(history)
+          ? history
+          : history?.events ?? history?.items ?? []
+
+        const mappedEvents: VehicleEvent[] = rawHistory.map(
+          (log: {
+            id: number
+            registration_number: string
+            direction: string
+            camera_id: string
+            authorized: boolean
+            timestamp: string
+            vehicle_id: number | null
+          }) => {
+            const idStr = String(log.id)
+            const plateStr = String(log.registration_number || 'UNKNOWN')
+            const norm = normalizePlate(plateStr)
+            const isWhitelisted = Boolean(whitelistRef.current[norm])
+
+            if (initializedRef.current && !seenIdsRef.current[idStr]) {
+              if (!log.authorized && !isWhitelisted) {
+                hasNewUnauthorized = true
+              }
+            }
+            seenIdsRef.current[idStr] = true
+
+            const parsedDate = log.timestamp ? new Date(log.timestamp) : new Date()
+            const dt = !Number.isNaN(parsedDate.getTime()) ? parsedDate : new Date()
+
+            return {
+              id: idStr,
+              plate: plateStr,
+              time: dt.toLocaleString('en-GB', {
+                timeZone: 'Asia/Colombo',
+                day: '2-digit',
+                month: '2-digit',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: false,
+              }),
+              shortTime: dt.toLocaleTimeString('en-GB', {
+                timeZone: 'Asia/Colombo',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: false,
+              }),
+              camera: log.camera_id || DEFAULT_CAMERA_ID,
+              device: deviceRef.current || 'Edge AI Node',
+              confidence: confDictRef.current[norm],
+              direction: parseEdgeDirection(log.direction),
+              registration: log.authorized ? 'Registered' : 'Not Registered',
+              authorization: log.authorized ? 'Authorized' : 'Unauthorized',
+              crop_image: cropDictRef.current[norm] ?? null,
+            }
+          }
         )
 
-        uniqueHistory.forEach((event) => seenIdsRef.current.add(event.id))
-
-        setEvents(uniqueHistory.slice(0, 500))
+        initializedRef.current = true
+        if (hasNewUnauthorized && soundRef.current) playAlertChime()
+        backendEventsRef.current = mappedEvents
+        mergeAndPublishEvents(mappedEvents)
       } catch (err) {
         console.error('Failed to load database event history:', err)
       }
     }
 
-    function connect() {
-      if (cancelled) return
-      setWsStatus('connecting')
-
-      const socket = new WebSocket(WS_URL)
-      wsRef.current = socket
-
-      socket.onopen = () => {
-        if (!cancelled) {
-          setWsStatus('connected')
-          setStreamKey((k) => k + 1)
-        }
-      }
-
-      socket.onmessage = (messageEvent) => {
-        if (cancelled) return
-        try {
-          const payload: VehicleEvent = JSON.parse(messageEvent.data)
-          ingestEvent(payload)
-        } catch (err) {
-          console.error('Failed to parse WebSocket message', err)
-        }
-      }
-
-      socket.onclose = () => {
-        if (cancelled) return
-        setWsStatus('disconnected')
-        reconnectTimeoutRef.current = window.setTimeout(connect, 2000)
-      }
-
-      socket.onerror = () => {
-        socket.close()
-      }
+    async function syncAll() {
+      await pollEdgeState()
+      await pollBackendEvents()
     }
 
-    loadHistory().then(connect)
+    syncAll()
+    const timer = window.setInterval(syncAll, Math.max(1500, POLL_INTERVAL_MS))
 
     return () => {
       cancelled = true
-      if (reconnectTimeoutRef.current) window.clearTimeout(reconnectTimeoutRef.current)
-      wsRef.current?.close()
+      window.clearInterval(timer)
     }
-  }, [enabled])
+  }, [enabled, edgeBaseUrl, mergeAndPublishEvents])
 
-  return { events, setAlerts, alerts, wsStatus, streamKey, bumpStream: () => setStreamKey((k) => k + 1) }
+  return {
+    events,
+    setAlerts,
+    alerts,
+    wsStatus,
+    streamKey,
+    edgeTelemetry,
+    bumpStream: () => setStreamKey((k) => k + 1),
+  }
 }
 
 export default function App() {
-    const [currentUser, setCurrentUser] = useState<{
-    email: string
-    role: string
-  } | null>(null)
-
+  const [currentUser, setCurrentUser] = useState<{ email: string; role: string } | null>(null)
   const [authLoading, setAuthLoading] = useState(true)
 
   useEffect(() => {
@@ -486,10 +772,8 @@ export default function App() {
         setAuthLoading(false)
         return
       }
-
       try {
         const user = await getCurrentUser()
-
         if (user.role === 'admin') {
           setCurrentUser(user)
         } else {
@@ -501,23 +785,39 @@ export default function App() {
         setAuthLoading(false)
       }
     }
-
     checkSession()
   }, [])
+
+  const [edgeBaseUrl, setEdgeBaseUrl] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(EDGE_URL_STORAGE_KEY)
+      return saved && (saved.startsWith('http') || saved.startsWith('/'))
+        ? saved
+        : DEFAULT_EDGE_BASE
+    } catch {
+      return DEFAULT_EDGE_BASE
+    }
+  })
+  const [edgeUrlDraft, setEdgeUrlDraft] = useState(edgeBaseUrl)
+
   const [activePage, setActivePage] = useState<PageId>('Overview')
   const [search, setSearch] = useState('')
   const [directionFilter, setDirectionFilter] = useState('All directions')
-  const [streamTab, setStreamTab] = useState<'SPLIT' | 'ALL' | 'ALERTS'>('SPLIT')
+  const [streamTab, setStreamTab] = useState<'SPLIT' | 'IN' | 'OUT' | 'ALL' | 'ALERTS'>('SPLIT')
   const [alertFilter, setAlertFilter] = useState('All alerts')
   const [selectedAlert, setSelectedAlert] = useState<SecurityAlert | null>(null)
   const [inspectedEvent, setInspectedEvent] = useState<VehicleEvent | null>(null)
+  const [showOccupancyModal, setShowOccupancyModal] = useState(false)
   const [toast, setToast] = useState('')
-  const [selectedCamera, setSelectedCamera] = useState('CAM-01')
+  const [selectedCamera, setSelectedCamera] = useState(DEFAULT_CAMERA_ID)
   const [hudOverlay, setHudOverlay] = useState(true)
   const [feedFullscreen, setFeedFullscreen] = useState(false)
   const [videoError, setVideoError] = useState(false)
+  const [videoLive, setVideoLive] = useState(false)
   const [soundEnabled, setSoundEnabled] = useState(true)
-  const [gateState, setGateState] = useState<'AUTO' | 'ENTRY_OPEN' | 'EXIT_OPEN' | 'LOCKDOWN'>('AUTO')
+  const [gateState, setGateState] = useState<'AUTO' | 'ENTRY_OPEN' | 'EXIT_OPEN' | 'LOCKDOWN'>(
+    'AUTO'
+  )
   const [clock, setClock] = useState(() => new Date())
   const [backendStats, setBackendStats] = useState({
     vehicles_inside: 0,
@@ -525,29 +825,62 @@ export default function App() {
     exits_today: 0,
   })
 
-  const toastTimerRef = useRef<number | null>(null)
-
-  const [whitelist, setWhitelist] = useState<WhitelistEntry[]>(() => {
-    try {
-      const saved = localStorage.getItem(WHITELIST_STORAGE_KEY)
-      return saved ? JSON.parse(saved) : DEFAULT_WHITELIST
-    } catch {
-      return DEFAULT_WHITELIST
-    }
-  })
+  // Connected Backend Fleet, Pending Approvals, Occupancy & Vehicle History State
+  const [backendVehicles, setBackendVehicles] = useState<BackendVehicle[]>([])
+  const [pendingVehicles, setPendingVehicles] = useState<BackendVehicle[]>([])
+  const [occupancyData, setOccupancyData] = useState<OccupancyResponse | null>(null)
+  const [vehicleActionBusy, setVehicleActionBusy] = useState(false)
   const [newPlateInput, setNewPlateInput] = useState('')
-  const [newOwnerInput, setNewOwnerInput] = useState('')
-  const [newRoleInput, setNewRoleInput] = useState('Faculty Staff')
+  const [newVehicleTypeInput, setNewVehicleTypeInput] = useState('car')
 
-  const whitelistSet = useMemo(() => new Set(whitelist.map((w) => normalizePlate(w.plate))), [whitelist])
+  const [dbHistory, setDbHistory] = useState<VehicleEvent[] | null>(null)
+  const [dbHistoryPlate, setDbHistoryPlate] = useState('')
+  const [dbHistoryLoading, setDbHistoryLoading] = useState(false)
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(WHITELIST_STORAGE_KEY, JSON.stringify(whitelist))
-    } catch {
-      // ignore storage errors
+  const toastTimerRef = useRef<number | null>(null)
+  const navBtnRefs = useRef<NavButtonLookup>({})
+  const [navPill, setNavPill] = useState({
+    left: 0,
+    top: 0,
+    width: 0,
+    height: 0,
+    ready: false,
+  })
+
+  // Approved vehicles lookup synced from PostgreSQL /vehicles
+  const whitelistLookup = useMemo(() => {
+    const dict: BoolLookup = {}
+    for (const v of backendVehicles) {
+      if (v.approval_status === 'approved') {
+        dict[normalizePlate(v.registration_number)] = true
+      }
     }
-  }, [whitelist])
+    return dict
+  }, [backendVehicles])
+
+  const loadFleetData = useCallback(async () => {
+    try {
+      const [allRes, pendingRes] = await Promise.all([getVehicles(), getPendingVehicles()])
+      setBackendVehicles(Array.isArray(allRes) ? allRes : [])
+      setPendingVehicles(Array.isArray(pendingRes) ? pendingRes : [])
+    } catch (error) {
+      console.error('Failed to load backend vehicles:', error)
+    }
+  }, [])
+
+  const loadStatsAndOccupancy = useCallback(async () => {
+    try {
+      const [statsRes, occRes] = await Promise.all([getDashboardStats(), getOccupancy()])
+      setBackendStats({
+        vehicles_inside: statsRes.vehicles_inside,
+        entries_today: statsRes.entries_today,
+        exits_today: statsRes.exits_today,
+      })
+      setOccupancyData(occRes)
+    } catch (error) {
+      console.error('Failed to load dashboard statistics / occupancy:', error)
+    }
+  }, [])
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000)
@@ -559,11 +892,12 @@ export default function App() {
       if (e.key !== 'Escape') return
       if (selectedAlert) setSelectedAlert(null)
       else if (inspectedEvent) setInspectedEvent(null)
+      else if (showOccupancyModal) setShowOccupancyModal(false)
       else if (feedFullscreen) setFeedFullscreen(false)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [selectedAlert, inspectedEvent, feedFullscreen])
+  }, [selectedAlert, inspectedEvent, showOccupancyModal, feedFullscreen])
 
   useEffect(() => {
     return () => {
@@ -571,54 +905,37 @@ export default function App() {
     }
   }, [])
 
-  const { events: rawEvents, alerts, setAlerts, wsStatus, streamKey, bumpStream } = useLiveVehicleFeed(
-    soundEnabled,
-    whitelistSet,
-    currentUser !== null
-  )
+  const {
+    events: rawEvents,
+    alerts,
+    setAlerts,
+    wsStatus,
+    streamKey,
+    edgeTelemetry,
+    bumpStream,
+  } = useLiveVehicleFeed(soundEnabled, whitelistLookup, currentUser !== null, edgeBaseUrl)
 
-  // Load dashboard statistics from PostgreSQL
   useEffect(() => {
     if (!currentUser) return
+    loadStatsAndOccupancy()
+    const refreshTimer = window.setInterval(loadStatsAndOccupancy, 8000)
+    return () => window.clearInterval(refreshTimer)
+  }, [currentUser, loadStatsAndOccupancy])
 
-    let cancelled = false
-
-    async function loadDashboardStats() {
-      try {
-        const data = await getDashboardStats()
-
-        if (cancelled) return
-
-        setBackendStats({
-          vehicles_inside: data.vehicles_inside,
-          entries_today: data.entries_today,
-          exits_today: data.exits_today,
-        })
-      } catch (error) {
-        console.error('Failed to load dashboard statistics:', error)
-      }
-    }
-
-    loadDashboardStats()
-
-    const refreshTimer = window.setInterval(loadDashboardStats, 10000)
-
-    return () => {
-      cancelled = true
-      window.clearInterval(refreshTimer)
-    }
-  }, [currentUser])
-
-  // Load persistent security alerts from PostgreSQL
   useEffect(() => {
     if (!currentUser) return
+    loadFleetData()
+    const refreshTimer = window.setInterval(loadFleetData, 10000)
+    return () => window.clearInterval(refreshTimer)
+  }, [currentUser, loadFleetData])
 
+  useEffect(() => {
+    if (!currentUser) return
     let cancelled = false
 
     async function loadSecurityAlerts() {
       try {
         const data = await getSecurityAlerts()
-
         if (cancelled) return
 
         const statusMap: Record<string, AlertStatus> = {
@@ -627,31 +944,33 @@ export default function App() {
           resolved: 'Resolved',
         }
 
-        const mappedAlerts: SecurityAlert[] = data.alerts.map((alert: {
-          id: number
-          registration_number: string
-          direction: string
-          timestamp: string
-          status: string
-          message: string
-        }) => ({
-          id: String(alert.id),
-          title: 'Unauthorized vehicle detected',
-          description: `${alert.direction.toUpperCase()} · ${alert.message}`,
-          plate: alert.registration_number,
-          time: new Date(alert.timestamp).toLocaleString('en-GB', {
-            timeZone: 'Asia/Colombo',
-            day: '2-digit',
-            month: '2-digit',
-            year: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: false,
-          }),
-          severity: 'High',
-          status: statusMap[alert.status] ?? 'Open',
-        }))
+        const mappedAlerts: SecurityAlert[] = data.alerts.map(
+          (alert: {
+            id: number
+            registration_number: string
+            direction: string
+            timestamp: string
+            status: string
+            message: string
+          }) => ({
+            id: String(alert.id),
+            title: 'Unregistered vehicle detected at gate',
+            description: `${alert.direction.toUpperCase()} · ${alert.message}`,
+            plate: alert.registration_number,
+            time: new Date(alert.timestamp).toLocaleString('en-GB', {
+              timeZone: 'Asia/Colombo',
+              day: '2-digit',
+              month: '2-digit',
+              year: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+              hour12: false,
+            }),
+            severity: 'High',
+            status: statusMap[alert.status] ?? 'Open',
+          })
+        )
 
         setAlerts(mappedAlerts)
       } catch (error) {
@@ -659,14 +978,8 @@ export default function App() {
       }
     }
 
-    // Load immediately when the administrator logs in
     loadSecurityAlerts()
-
-    // Refresh alerts every 10 seconds
-    const refreshTimer = window.setInterval(() => {
-      loadSecurityAlerts()
-    }, 5000)
-
+    const refreshTimer = window.setInterval(loadSecurityAlerts, 4500)
     return () => {
       cancelled = true
       window.clearInterval(refreshTimer)
@@ -679,60 +992,206 @@ export default function App() {
 
   const events = useMemo(() => {
     return rawEvents.map((ev) => {
-      if (whitelistSet.has(normalizePlate(ev.plate))) {
-        return { ...ev, registration: 'Registered' as const, authorization: 'Authorized' as const }
+      if (whitelistLookup[normalizePlate(ev.plate)]) {
+        return {
+          ...ev,
+          registration: 'Registered' as const,
+          authorization: 'Authorized' as const,
+        }
       }
       return ev
     })
-  }, [rawEvents, whitelistSet])
+  }, [rawEvents, whitelistLookup])
+
+  const metrics = useMemo(() => {
+    const unresolved = alerts.filter((a) => a.status === 'Open').length
+    return {
+      entries: backendStats.entries_today,
+      exits: backendStats.exits_today,
+      inside: occupancyData?.vehicles_inside ?? backendStats.vehicles_inside,
+      unresolved,
+    }
+  }, [backendStats, occupancyData, alerts])
+
+  // Smooth 2D Spring Sliding Pill for the Top Navigation Bar
+  useEffect(() => {
+    if (authLoading || !currentUser) return
+    const updatePill = () => {
+      const btn = navBtnRefs.current[activePage]
+      if (btn) {
+        setNavPill({
+          left: btn.offsetLeft,
+          top: btn.offsetTop,
+          width: btn.offsetWidth,
+          height: btn.offsetHeight,
+          ready: true,
+        })
+      }
+    }
+    const raf = window.requestAnimationFrame(updatePill)
+    window.addEventListener('resize', updatePill)
+    return () => {
+      window.cancelAnimationFrame(raf)
+      window.removeEventListener('resize', updatePill)
+    }
+  }, [activePage, metrics.unresolved, currentUser, authLoading])
 
   const showToast = useCallback((msg: string) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
     setToast(msg)
-    toastTimerRef.current = window.setTimeout(() => setToast(''), 3200)
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 3400)
   }, [])
 
-  function addPlateToWhitelist(plate: string, owner = 'Authorized Campus Vehicle', role = 'Verified Pass') {
-    const formatted = plate.trim().toUpperCase()
-    if (!formatted) return
-    if (whitelistSet.has(normalizePlate(formatted))) {
-      showToast(`${formatted} is already authorized.`)
-      return
-    }
-    setWhitelist((prev) => [
-      {
-        plate: formatted,
-        owner: owner.trim() || 'Authorized Campus Vehicle',
-        role: role.trim() || 'Verified Pass',
-        addedAt: new Date().toLocaleTimeString(),
-      },
-      ...prev,
-    ])
-    showToast(`Authorized ${formatted} and synced to campus whitelist.`)
+  function handleLogout() {
+    clearToken()
+    setCurrentUser(null)
   }
 
-  function removePlateFromWhitelist(plate: string) {
-    setWhitelist((prev) => prev.filter((item) => normalizePlate(item.plate) !== normalizePlate(plate)))
-    showToast(`Removed ${plate} from whitelist.`)
+  function saveEdgeEndpoint(urlInput: string) {
+    const cleaned = urlInput.trim().replace(/\/$/, '') || DEFAULT_EDGE_BASE
+    setEdgeBaseUrl(cleaned)
+    setEdgeUrlDraft(cleaned)
+    setVideoError(false)
+    bumpStream()
+    try {
+      localStorage.setItem(EDGE_URL_STORAGE_KEY, cleaned)
+    } catch {
+      // ignore
+    }
+    showToast(`Edge stream endpoint updated to ${cleaned}`)
+  }
+
+  // Register + Approve vehicle directly in PostgreSQL Backend
+  async function addPlateToWhitelist(plate: string, vehicleType = 'car') {
+    const formatted = plate.trim().toUpperCase()
+    const cleanType = vehicleType.trim().toLowerCase() || 'car'
+    if (!formatted) return
+
+    setVehicleActionBusy(true)
+    try {
+      const existing = backendVehicles.find(
+        (v) => normalizePlate(v.registration_number) === normalizePlate(formatted)
+      )
+
+      if (existing) {
+        if (existing.approval_status === 'approved') {
+          showToast(`${formatted} is already approved in Fleet Directory.`)
+          return
+        }
+        if (existing.approval_status === 'pending') {
+          await updateVehicleApproval(existing.id, 'approved')
+          await Promise.all([loadFleetData(), loadStatsAndOccupancy()])
+          showToast(`Approved pending vehicle ${formatted} in database.`)
+          return
+        }
+        showToast(`${formatted} already exists with status "${existing.approval_status}".`)
+        return
+      }
+
+      const created = await registerVehicle(formatted, cleanType)
+      const createdId = created?.vehicle?.id
+      if (createdId) {
+        await updateVehicleApproval(createdId, 'approved')
+      }
+      await Promise.all([loadFleetData(), loadStatsAndOccupancy()])
+      showToast(`Registered & authorized ${formatted} in PostgreSQL database.`)
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Failed to authorize vehicle.')
+      await loadFleetData()
+    } finally {
+      setVehicleActionBusy(false)
+    }
+  }
+
+  async function handleVehicleApproval(
+    vehicleId: number,
+    plate: string,
+    status: 'approved' | 'rejected'
+  ) {
+    setVehicleActionBusy(true)
+    try {
+      await updateVehicleApproval(vehicleId, status)
+      await Promise.all([loadFleetData(), loadStatsAndOccupancy()])
+      showToast(`Vehicle ${plate} marked ${status} in database.`)
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Failed to update vehicle approval.')
+    } finally {
+      setVehicleActionBusy(false)
+    }
+  }
+
+  async function handleDbHistorySearch(e?: React.FormEvent) {
+    if (e) e.preventDefault()
+    const query = search.trim().toUpperCase()
+    if (!query) {
+      setDbHistory(null)
+      setDbHistoryPlate('')
+      return
+    }
+    setDbHistoryLoading(true)
+    try {
+      const data = await getVehicleHistory(query)
+      const rawList = Array.isArray(data?.history) ? data.history : []
+      const mapped: VehicleEvent[] = rawList.map(
+        (log: {
+          id: number
+          registration_number: string
+          direction: string
+          camera_id: string
+          authorized: boolean
+          timestamp: string
+          vehicle_id: number | null
+        }) => {
+          const parsedDate = log.timestamp ? new Date(log.timestamp) : new Date()
+          const dt = !Number.isNaN(parsedDate.getTime()) ? parsedDate : new Date()
+          return {
+            id: String(log.id),
+            plate: String(log.registration_number || query),
+            time: dt.toLocaleString('en-GB', {
+              timeZone: 'Asia/Colombo',
+              day: '2-digit',
+              month: '2-digit',
+              year: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+              hour12: false,
+            }),
+            shortTime: dt.toLocaleTimeString('en-GB', {
+              timeZone: 'Asia/Colombo',
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+              hour12: false,
+            }),
+            camera: log.camera_id || DEFAULT_CAMERA_ID,
+            device: 'Database Archive',
+            direction: parseEdgeDirection(log.direction),
+            registration: log.authorized ? 'Registered' : 'Not Registered',
+            authorization: log.authorized ? 'Authorized' : 'Unauthorized',
+            crop_image: null,
+          }
+        }
+      )
+      setDbHistoryPlate(data?.registration_number || query)
+      setDbHistory(mapped)
+      showToast(
+        `Loaded ${mapped.length} database history record(s) for ${data?.registration_number || query}.`
+      )
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Failed to load vehicle history.')
+    } finally {
+      setDbHistoryLoading(false)
+    }
   }
 
   const latestEvent = events[0] ?? null
   const inEvents = useMemo(() => events.filter((e) => e.direction === 'ENTRY'), [events])
   const outEvents = useMemo(() => events.filter((e) => e.direction === 'EXIT'), [events])
-  const alertEvents = useMemo(() => events.filter((e) => e.registration === 'Not Registered'), [events])
-
-  const metrics = useMemo(() => {
-    const unresolved = alerts.filter(
-      (a) => a.status === 'Open'
-    ).length
-
-    return {
-      entries: backendStats.entries_today,
-      exits: backendStats.exits_today,
-      inside: backendStats.vehicles_inside,
-      unresolved,
-    }
-  }, [backendStats, alerts])
+  const alertEvents = useMemo(
+    () => events.filter((e) => e.registration === 'Not Registered'),
+    [events]
+  )
 
   const filteredEvents = useMemo(() => {
     const query = search.trim().toLowerCase()
@@ -740,17 +1199,22 @@ export default function App() {
       const matchesSearch =
         !query ||
         `${event.plate} ${event.id} ${event.camera} ${event.device}`.toLowerCase().includes(query)
-      const matchesDirection = directionFilter === 'All directions' || event.direction === directionFilter
+      const matchesDirection =
+        directionFilter === 'All directions' || event.direction === directionFilter
       return matchesSearch && matchesDirection
     })
   }, [events, search, directionFilter])
+
+  const displayedHistoryEvents = dbHistory !== null ? dbHistory : filteredEvents
 
   const filteredAlerts = useMemo(() => {
     const query = search.trim().toLowerCase()
     return alerts.filter((alert) => {
       const matchesSearch =
         !query ||
-        `${alert.title} ${alert.description} ${alert.plate} ${alert.id}`.toLowerCase().includes(query)
+        `${alert.title} ${alert.description} ${alert.plate} ${alert.id}`
+          .toLowerCase()
+          .includes(query)
       const matchesStatus = alertFilter === 'All alerts' || alert.status === alertFilter
       return matchesSearch && matchesStatus
     })
@@ -758,28 +1222,21 @@ export default function App() {
 
   async function updateAlert(id: string, status: AlertStatus) {
     try {
-      const backendStatus =
-        status === 'Acknowledged' ? 'acknowledged' : 'resolved'
-
+      const backendStatus = status === 'Acknowledged' ? 'acknowledged' : 'resolved'
       await updateSecurityAlert(Number(id), backendStatus)
-
       setAlerts((current) =>
-        current.map((alert) =>
-          alert.id === id ? { ...alert, status } : alert
-        )
+        current.map((alert) => (alert.id === id ? { ...alert, status } : alert))
       )
-
       setSelectedAlert(null)
-      showToast(`Alert ${id} marked ${status.toLowerCase()}.`)
+      showToast(`Security alert #${id} marked ${status.toLowerCase()}.`)
     } catch (error) {
-      showToast(
-        error instanceof Error ? error.message : 'Failed to update alert.'
-      )
+      showToast(error instanceof Error ? error.message : 'Failed to update alert.')
     }
   }
 
   function exportEvents() {
-    const header = 'Event ID,Plate,Time,Camera,Device,Direction,Registration Status,Authorization,Confidence'
+    const header =
+      'Event ID,Plate,Time,Camera,Device,Direction,Registration Status,Authorization,Confidence'
     const rows = filteredEvents.map((event) =>
       [
         event.id,
@@ -799,24 +1256,38 @@ export default function App() {
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = `smartvehicle-events-${new Date().toISOString().slice(0, 10)}.csv`
+    link.download = `anpr-ledger-${new Date().toISOString().slice(0, 10)}.csv`
     link.click()
     URL.revokeObjectURL(url)
-    showToast(`Exported ${filteredEvents.length} events to CSV.`)
+    showToast(`Exported ${filteredEvents.length} records to CSV.`)
   }
 
-  function triggerGateAction(mode: 'AUTO' | 'ENTRY_OPEN' | 'EXIT_OPEN' | 'LOCKDOWN', label: string) {
+  function triggerGateAction(
+    mode: 'AUTO' | 'ENTRY_OPEN' | 'EXIT_OPEN' | 'LOCKDOWN',
+    label: string
+  ) {
     setGateState(mode)
-    showToast(`Gate Hardware: ${label}`)
+    showToast(`Gate Controller: ${label}`)
   }
 
-  const liveTone = wsStatus === 'connected' ? 'green' : wsStatus === 'connecting' ? 'amber' : 'red'
-  const liveLabel = wsStatus === 'connected' ? 'AI ONLINE' : wsStatus === 'connecting' ? 'CONNECTING' : 'OFFLINE'
+  const resolvedVideoSrc =
+    edgeBaseUrl === DEFAULT_EDGE_BASE
+      ? EDGE_VIDEO_URL
+      : `${edgeBaseUrl.replace(/\/$/, '')}/video_feed`
+
+  const isEdgeLive = wsStatus === 'connected' || (videoLive && !videoError)
+  const liveTone = isEdgeLive ? 'solid-lime' : wsStatus === 'connecting' ? 'gray' : 'dark'
+  const liveLabel = isEdgeLive ? 'EDGE LIVE' : wsStatus === 'connecting' ? 'SYNCING' : 'EDGE OFFLINE'
 
   if (authLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#03060E] text-cyan-400">
-        Checking administrator session...
+      <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-[#EBEFF4] text-[#14171D]">
+        <div className="neu-card-lime neu-lime-breath flex h-20 w-20 items-center justify-center rounded-3xl text-[#14171D]">
+          <ShieldCheck size={42} className="animate-pulse" />
+        </div>
+        <span className="font-mono text-lg font-black uppercase tracking-[0.2em] text-[#14171D]">
+          Verifying {INSTITUTION_NAME} Session...
+        </span>
       </div>
     )
   }
@@ -826,168 +1297,224 @@ export default function App() {
   }
 
   return (
-    <div className="tactical-grid min-h-screen bg-[#03060E] text-white selection:bg-cyan-400 selection:text-slate-950">
-      {/* Top Ambient Spotlight */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 h-80 bg-[radial-gradient(ellipse_75%_55%_at_50%_-15%,rgba(34,211,238,0.16),transparent)]" />
+    <div className="min-h-screen w-full bg-[#EBEFF4] text-[#14171D] selection:bg-[#A3E635] selection:text-[#14171D]">
+      {/* ==================== 2026 CRISP WHITE + LIME + CHARCOAL HEADER ==================== */}
+      <header className="sticky top-0 z-40 border-b border-white/80 bg-white/90 shadow-[0_10px_30px_rgba(148,163,184,0.22)] backdrop-blur-xl">
+        {/* Vibrant Lime-Charcoal Top Rail */}
+        <div className="h-1.5 w-full bg-gradient-to-r from-[#14171D] via-[#A3E635] to-[#14171D]" />
 
-      {/* ==================== TOP GLASS COMMAND NAVIGATION BAR ==================== */}
-      <header className="sticky top-0 z-40 border-b border-white/15 bg-[#060A15]/90 backdrop-blur-2xl">
-        <div className="mx-auto flex max-w-[1920px] flex-wrap items-center justify-between gap-4 px-5 py-3.5 lg:px-8">
-          {/* Brand Identity */}
-          <div className="flex items-center gap-3.5">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-cyan-400 via-sky-400 to-emerald-400 text-slate-950 shadow-[0_0_24px_rgba(34,211,238,0.5)]">
-              <ShieldCheck size={25} strokeWidth={2.5} />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-lg font-black tracking-tight text-white">SmartVehicle</span>
-                <span className="rounded-md bg-cyan-400 px-2 py-0.5 text-[11px] font-black tracking-wider text-slate-950">
-                  VISION PRO
-                </span>
+        <div className="w-full space-y-4 px-5 py-4 lg:px-7">
+          {/* TIER 1: COMMANDING BILINGUAL INSTITUTION HEADER + LIVE CONTROLS */}
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <div className="neu-card-lime neu-lime-breath flex h-15 w-15 shrink-0 items-center justify-center rounded-2xl text-[#14171D] transition-transform duration-300 hover:scale-105">
+                <ShieldCheck size={32} strokeWidth={2.4} />
               </div>
-              <p className="text-xs font-medium text-slate-300">University Autonomous Gate &amp; ANPR System</p>
+              <div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <h1 className="text-2xl font-black tracking-tight text-[#14171D] sm:text-3xl lg:text-[2.1rem] lg:leading-tight">
+                    {INSTITUTION_NAME}
+                  </h1>
+                  <span className="rounded-xl bg-[#14171D] px-3.5 py-1 text-sm font-extrabold tracking-wide text-[#A3E635] shadow-sm">
+                    {INSTITUTION_NAME_SI}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-sm font-semibold text-[#64748B] sm:text-base">
+                  {INSTITUTION_UNIT}
+                </p>
+              </div>
+            </div>
+
+            {/* Live Status & Controls */}
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="neu-inset hidden items-center gap-2.5 rounded-2xl px-4 py-2.5 font-mono text-base font-black text-[#14171D] sm:flex">
+                <Clock3 size={19} className="text-[#65A30D]" />
+                {clock.toLocaleTimeString([], { hour12: false })}
+              </div>
+
+              <button
+                onClick={() => {
+                  setSoundEnabled((s) => {
+                    const next = !s
+                    showToast(next ? 'Alert audio enabled.' : 'Alert audio muted.')
+                    return next
+                  })
+                }}
+                title={soundEnabled ? 'Mute alert audio' : 'Enable alert audio'}
+                className={`flex h-12 w-12 items-center justify-center rounded-2xl transition ${
+                  soundEnabled
+                    ? 'neu-btn-lime text-[#14171D]'
+                    : 'neu-btn text-[#64748B]'
+                }`}
+              >
+                {soundEnabled ? <Volume2 size={21} /> : <VolumeX size={21} />}
+              </button>
+
+              <button
+                onClick={() => setActivePage('Security Alerts')}
+                aria-label="Open Security Alerts"
+                className="neu-btn relative flex h-12 w-12 items-center justify-center rounded-2xl text-[#14171D]"
+              >
+                <Bell size={21} />
+                {metrics.unresolved > 0 && (
+                  <span className="absolute -right-1.5 -top-1.5 flex h-6 min-w-6 items-center justify-center rounded-full bg-[#14171D] px-1.5 font-mono text-xs font-black text-[#A3E635] ring-2 ring-white">
+                    {metrics.unresolved}
+                  </span>
+                )}
+              </button>
+
+              <StatusPill tone={liveTone} pulse={isEdgeLive}>
+                {liveLabel}
+              </StatusPill>
+
+              <button
+                onClick={handleLogout}
+                title={`Signed in as ${currentUser.email}`}
+                className="neu-btn-dark inline-flex items-center gap-2 rounded-2xl px-4 py-2.5 text-base font-extrabold"
+              >
+                <LogOut size={18} className="text-[#A3E635]" />
+                <span className="hidden xl:inline">Sign Out</span>
+              </button>
             </div>
           </div>
 
-          {/* Segmented Pill Navigation */}
-          <nav className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-white/15 bg-slate-950/90 p-1.5 shadow-inner">
+          {/* TIER 2: LARGE ANIMATED SPRING-PILL GATE CONSOLE NAVIGATION BAR */}
+          <nav
+            aria-label="Primary Gate Navigation"
+            className="neu-nav-dock flex flex-wrap items-center gap-2 rounded-2xl p-2"
+          >
+            {navPill.ready && (
+              <span
+                aria-hidden="true"
+                className="neu-nav-slider"
+                style={{
+                  transform: `translate3d(${navPill.left}px, ${navPill.top}px, 0)`,
+                  width: `${navPill.width}px`,
+                  height: `${navPill.height}px`,
+                }}
+              />
+            )}
+
             {navigation.map(({ label, shortLabel, icon: Icon }) => {
               const active = activePage === label
               return (
                 <button
                   key={label}
+                  ref={(el) => {
+                    navBtnRefs.current[label] = el
+                  }}
                   onClick={() => {
                     setActivePage(label)
                     setSearch('')
+                    setDbHistory(null)
+                    setDbHistoryPlate('')
                   }}
-                  className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-bold transition-all ${
+                  className={`neu-nav-item flex flex-1 items-center justify-center gap-2.5 whitespace-nowrap rounded-2xl px-5 py-3 text-base font-extrabold sm:flex-initial lg:px-6 lg:text-[1.05rem] ${
                     active
-                      ? 'bg-gradient-to-r from-cyan-400 to-emerald-400 text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.45)]'
-                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                      ? `neu-nav-item-active text-white ${!navPill.ready ? 'bg-[#171A21]' : ''}`
+                      : 'text-[#334155]'
                   }`}
                 >
-                  <Icon size={17} strokeWidth={2.3} />
+                  <Icon
+                    size={21}
+                    strokeWidth={active ? 2.5 : 2.1}
+                    className={`neu-nav-icon ${active ? 'text-[#A3E635]' : 'text-[#65A30D]'}`}
+                  />
                   <span>{shortLabel}</span>
                   {label === 'Security Alerts' && metrics.unresolved > 0 && (
                     <span
-                      className={`ml-0.5 rounded-full px-2 py-0.5 font-mono text-xs font-black ${
-                        active ? 'bg-slate-950 text-white' : 'bg-rose-500 text-white'
+                      className={`rounded-full px-2.5 py-0.5 font-mono text-xs font-black transition-colors ${
+                        active
+                          ? 'bg-[#A3E635] text-[#14171D]'
+                          : 'bg-[#14171D] text-[#A3E635]'
                       }`}
                     >
                       {metrics.unresolved}
+                    </span>
+                  )}
+                  {label === 'Settings' && pendingVehicles.length > 0 && (
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 font-mono text-xs font-black transition-colors ${
+                        active
+                          ? 'bg-[#A3E635] text-[#14171D]'
+                          : 'bg-[#14171D] text-[#A3E635]'
+                      }`}
+                    >
+                      {pendingVehicles.length}
                     </span>
                   )}
                 </button>
               )
             })}
           </nav>
-
-          {/* Right Live Telemetry Controls */}
-          <div className="flex items-center gap-3">
-            <div className="hidden items-center gap-2.5 rounded-xl border border-white/15 bg-slate-900/90 px-3.5 py-2 sm:flex">
-              <Radio size={15} className="animate-pulse text-cyan-400" />
-              <span className="font-mono text-sm font-extrabold tracking-wider text-white">
-                {clock.toLocaleTimeString([], { hour12: false })}
-              </span>
-            </div>
-
-            <button
-              onClick={() => {
-                setSoundEnabled((s) => {
-                  const next = !s
-                  showToast(next ? 'Security alert audio enabled.' : 'Security alert audio muted.')
-                  return next
-                })
-              }}
-              title={soundEnabled ? 'Mute alert sound' : 'Enable alert sound'}
-              className={`flex h-10 w-10 items-center justify-center rounded-xl border transition ${
-                soundEnabled
-                  ? 'border-cyan-400/40 bg-cyan-400/15 text-cyan-300 hover:bg-cyan-400/25'
-                  : 'border-white/15 bg-slate-900 text-slate-400 hover:text-white'
-              }`}
-            >
-              {soundEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}
-            </button>
-
-            <button
-              onClick={() => setActivePage('Security Alerts')}
-              aria-label="Security Alerts"
-              className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-white/15 bg-slate-900 text-slate-200 hover:border-white/30 hover:text-white"
-            >
-              <Bell size={18} />
-              {metrics.unresolved > 0 && (
-                <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[11px] font-black text-white shadow-[0_0_12px_rgba(244,63,94,0.9)]">
-                  {metrics.unresolved}
-                </span>
-              )}
-            </button>
-
-            <StatusPill tone={liveTone} pulse={wsStatus === 'connected'}>
-              {liveLabel}
-            </StatusPill>
-          </div>
         </div>
       </header>
 
-      {/* ==================== MAIN WORKSPACE ==================== */}
-      <main className="mx-auto max-w-[1920px] space-y-6 p-5 lg:px-8 lg:py-6">
-        {/* ==================== OVERVIEW PAGE ==================== */}
+      {/* ==================== 100% FULL-WIDTH WORKSPACE ==================== */}
+      <main className="w-full space-y-5 px-5 py-5 lg:px-7">
+        {/* ==================== OVERVIEW / GATE CONSOLE ==================== */}
         {activePage === 'Overview' && (
-          <div className="grid gap-6 xl:grid-cols-[1fr_500px]">
-            {/* LEFT HERO COLUMN: 4 LUMINOUS KPI CARDS + OPTICAL CAMERA STAGE */}
-            <div className="space-y-6">
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <HeroMetricCard
-                  label="Vehicles Inside"
-                  value={String(metrics.inside)}
-                  sublabel="Active campus occupancy"
-                  icon={CarFront}
-                  theme="cyan"
-                />
-                <HeroMetricCard
-                  label="Entries Today"
-                  value={String(metrics.entries)}
-                  sublabel="Inbound gate crossings"
-                  icon={ArrowDownLeft}
-                  theme="emerald"
-                />
-                <HeroMetricCard
-                  label="Exits Today"
-                  value={String(metrics.exits)}
-                  sublabel="Outbound gate crossings"
-                  icon={ArrowUpRight}
-                  theme="sky"
-                />
-                <HeroMetricCard
-                  label="Open Alerts"
-                  value={String(metrics.unresolved)}
-                  sublabel="Unregistered plates"
-                  icon={ShieldAlert}
-                  theme="rose"
-                />
-              </div>
+          <>
+            {/* 4 VIBRANT COLOR-MIXED KPI TILES (LIME + MINT + WHITE + CHARCOAL) */}
+            <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <MetricTile
+                label="Vehicles Inside"
+                value={String(metrics.inside)}
+                sublabel={
+                  occupancyData
+                    ? `${occupancyData.authorized_vehicles_inside} auth · ${occupancyData.unauthorized_vehicles_inside} unauth`
+                    : 'Active on campus'
+                }
+                icon={Building2}
+                variant="lime"
+                onClick={() => setShowOccupancyModal(true)}
+              />
+              <MetricTile
+                label="Entries Today"
+                value={String(metrics.entries)}
+                sublabel="Inbound crossings"
+                icon={ArrowDownLeft}
+                variant="mint"
+              />
+              <MetricTile
+                label="Exits Today"
+                value={String(metrics.exits)}
+                sublabel="Outbound crossings"
+                icon={ArrowUpRight}
+                variant="white"
+              />
+              <MetricTile
+                label="Open Alerts"
+                value={String(metrics.unresolved)}
+                sublabel="Unregistered plates"
+                icon={ShieldAlert}
+                variant="dark"
+                onClick={() => setActivePage('Security Alerts')}
+              />
+            </section>
 
-              {/* OPTICAL CAMERA STAGE */}
+            {/* MAIN 2-COLUMN COMMAND GRID: GENEROUS WIDE RIGHT SIDEBAR (51.5% / 48.5%) */}
+            <div className="grid items-start gap-5 xl:grid-cols-[1.06fr_1fr]">
+              {/* LEFT: LIVE OPTICAL CCTV STAGE */}
               <section
-                className={`overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C] shadow-[0_20px_50px_rgba(0,0,0,0.65)] ${
-                  feedFullscreen ? 'fixed inset-4 z-50 flex flex-col bg-[#03060E]' : ''
+                className={`neu-card uoc-fade-in overflow-hidden rounded-3xl ${
+                  feedFullscreen ? 'fixed inset-4 z-50 flex flex-col' : ''
                 }`}
               >
-                {/* Camera Header */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 bg-slate-950/90 px-5 py-4">
-                  <div className="flex items-center gap-3.5">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/40 bg-cyan-400/15 text-cyan-300">
-                      <Camera size={20} />
+                {/* Camera Header Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] bg-white px-6 py-5">
+                  <div className="flex items-center gap-4">
+                    <div className="flex h-13 w-13 shrink-0 items-center justify-center rounded-2xl bg-[#14171D] text-[#A3E635] shadow-md">
+                      <Camera size={25} />
                     </div>
                     <div>
-                      <div className="flex items-center gap-2.5">
-                        <h2 className="text-base font-extrabold text-white">Live Optical ANPR Feed</h2>
-                        <span className="rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-xs font-bold text-emerald-300">
-                          YOLO11n + EasyOCR
-                        </span>
-                      </div>
-                      <p className="text-xs font-medium text-slate-300">
-                        Real-time bounding box tracking &amp; multi-frame license plate resolution
+                      <h2 className="text-xl font-black tracking-tight text-[#14171D]">
+                        Live Optical ANPR Gate Feed
+                      </h2>
+                      <p className="mt-0.5 text-sm font-semibold text-[#64748B] sm:text-base">
+                        {edgeTelemetry
+                          ? `${edgeTelemetry.device} · Zone: ${edgeTelemetry.zone_mode.toUpperCase()}`
+                          : `${MODEL_STACK_LABEL} · Real-Time Gate Surveillance`}
                       </p>
                     </div>
                   </div>
@@ -996,317 +1523,438 @@ export default function App() {
                     <select
                       value={selectedCamera}
                       onChange={(e) => setSelectedCamera(e.target.value)}
-                      className="rounded-xl border border-white/20 bg-slate-900 px-3.5 py-2 text-xs font-bold text-white outline-none focus:border-cyan-400"
+                      className="neu-inset rounded-2xl px-4 py-2.5 text-base font-bold text-[#14171D] outline-none focus:ring-2 focus:ring-[#A3E635]"
                     >
-                      <option value="CAM-01">CAM-01 · Main Gate (Dual-Lane)</option>
-                      <option value="CAM-02">CAM-02 · North Entrance</option>
+                      {CAMERA_GATES.map((gate) => (
+                        <option key={gate.id} value={gate.id}>
+                          {gate.id} · {gate.name}
+                        </option>
+                      ))}
                     </select>
 
                     <button
                       onClick={() => setHudOverlay((h) => !h)}
-                      className={`rounded-xl border px-3.5 py-2 text-xs font-bold transition ${
-                        hudOverlay
-                          ? 'border-cyan-400/50 bg-cyan-400/20 text-cyan-200'
-                          : 'border-white/15 bg-slate-900 text-slate-300'
-                      }`}
+                      className={`${
+                        hudOverlay ? 'neu-btn-lime' : 'neu-btn text-[#334155]'
+                      } rounded-2xl px-4 py-2.5 text-base font-extrabold`}
                     >
                       HUD {hudOverlay ? 'ON' : 'OFF'}
                     </button>
 
                     <button
                       onClick={exportEvents}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800"
+                      className="neu-btn inline-flex items-center gap-2 rounded-2xl px-4 py-2.5 text-base font-extrabold text-[#14171D]"
                     >
-                      <Download size={14} /> CSV
+                      <Download size={18} className="text-[#65A30D]" /> CSV
                     </button>
 
                     <button
                       onClick={() => setFeedFullscreen((f) => !f)}
                       title={feedFullscreen ? 'Exit fullscreen' : 'Fullscreen feed'}
-                      className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/20 bg-slate-900 text-white hover:bg-slate-800"
+                      className="neu-btn-dark flex h-11 w-11 items-center justify-center rounded-2xl"
                     >
-                      {feedFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+                      {feedFullscreen ? (
+                        <Minimize2 size={20} className="text-[#A3E635]" />
+                      ) : (
+                        <Maximize2 size={20} className="text-[#A3E635]" />
+                      )}
                     </button>
                   </div>
                 </div>
 
-                {/* Video Viewport */}
-                <div className={`hud-scanline relative flex w-full items-center justify-center bg-black ${feedFullscreen ? 'flex-1' : 'aspect-video'}`}>
-                  {wsStatus === 'connected' && !videoError ? (
+                {/* High-Contrast Charcoal Telemetry Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-[#171A21] px-6 py-3 font-mono text-sm font-semibold text-[#CBD5E1] sm:text-base">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <span className="inline-flex items-center gap-2 text-white">
+                      <Cpu size={18} className="text-[#A3E635]" />
+                      {edgeTelemetry ? edgeTelemetry.device : 'Edge Node Standby'}
+                    </span>
+                    <span className="inline-flex items-center gap-2">
+                      <Gauge size={18} className="text-[#A3E635]" />
+                      Video:{' '}
+                      <strong className="text-white">
+                        {edgeTelemetry ? `${edgeTelemetry.video_fps.toFixed(1)} FPS` : '--'}
+                      </strong>
+                      <span className="text-[#475569]">|</span>
+                      AI:{' '}
+                      <strong className="text-[#A3E635]">
+                        {edgeTelemetry ? `${edgeTelemetry.ai_fps.toFixed(1)} FPS` : '--'}
+                      </strong>
+                    </span>
+                    {edgeTelemetry && (
+                      <span>
+                        OCR:{' '}
+                        <strong className="text-[#A3E635]">
+                          {edgeTelemetry.ocr_ms.toFixed(0)}ms
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-sm text-[#94A3B8]">{resolvedVideoSrc}</span>
+                </div>
+
+                {/* VIDEO VIEWPORT */}
+                <div
+                  className={`relative flex w-full items-center justify-center bg-[#0F1218] ${
+                    feedFullscreen ? 'flex-1' : 'aspect-video min-h-[480px] xl:min-h-[600px]'
+                  }`}
+                >
+                  {!videoError ? (
                     <>
                       <img
-                        key={streamKey}
-                        src={`${API_BASE}/video_feed?t=${streamKey}`}
-                        alt="Live ANPR camera feed"
-                        onError={() => setVideoError(true)}
+                        key={resolvedVideoSrc + '-' + streamKey}
+                        src={`${resolvedVideoSrc}?k=${streamKey}`}
+                        alt={`${INSTITUTION_NAME} Live ANPR Feed`}
+                        onLoad={() => setVideoLive(true)}
+                        onError={() => {
+                          setVideoLive(false)
+                          setVideoError(true)
+                        }}
                         className="h-full w-full object-contain"
                       />
                       {hudOverlay && (
-                        <div className="pointer-events-none absolute inset-0 p-5">
-                          <div className="absolute left-5 top-5 h-7 w-7 border-l-2 border-t-2 border-cyan-400" />
-                          <div className="absolute right-5 top-5 h-7 w-7 border-r-2 border-t-2 border-cyan-400" />
-                          <div className="absolute bottom-5 left-5 h-7 w-7 border-b-2 border-l-2 border-cyan-400" />
-                          <div className="absolute bottom-5 right-5 h-7 w-7 border-b-2 border-r-2 border-cyan-400" />
-
-                          <div className="inline-flex items-center gap-2.5 rounded-xl border border-white/20 bg-black/75 px-3.5 py-1.5 font-mono text-xs font-bold text-white backdrop-blur-md">
-                            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-500" />
-                            <span>LIVE · {selectedCamera} · {clock.toLocaleTimeString([], { hour12: false })}</span>
-                          </div>
+                        <div className="pointer-events-none absolute left-5 top-5 flex items-center gap-3 rounded-2xl border border-[#A3E635]/50 bg-[#14171D]/88 px-4 py-2.5 font-mono text-base font-bold text-white shadow-xl backdrop-blur-md">
+                          <span className="h-3 w-3 animate-pulse rounded-full bg-[#A3E635]" />
+                          <span className="text-[#A3E635]">LIVE</span>
+                          <span className="text-[#64748B]">·</span>
+                          <span>{selectedCamera}</span>
+                          <span className="text-[#64748B]">·</span>
+                          <span className="text-[#E2E8F0]">
+                            {clock.toLocaleTimeString([], { hour12: false })}
+                          </span>
                         </div>
                       )}
                     </>
                   ) : (
-                    <div className="flex flex-col items-center gap-3 p-8 text-center">
-                      <WifiOff size={40} className="text-amber-400" />
-                      <p className="text-base font-bold text-white">
-                        {videoError ? 'Video Stream Interrupted' : 'Waiting for Backend Video Stream'}
+                    <div className="flex flex-col items-center gap-5 p-10 text-center">
+                      <div className="flex h-18 w-18 items-center justify-center rounded-3xl border border-[#A3E635]/40 bg-[#1C2028] text-[#A3E635] shadow-lg">
+                        <WifiOff size={36} />
+                      </div>
+                      <p className="text-2xl font-black text-white">
+                        {videoError ? 'Edge Video Stream Interrupted' : 'Waiting for Edge AI Server'}
                       </p>
-                      <p className="text-xs text-slate-300">
-                        Ensure backend server is running at {API_BASE}
+                      <p className="max-w-lg text-base leading-relaxed text-[#CBD5E1]">
+                        Start the Edge ANPR service to connect live CCTV bounding boxes and plate
+                        crops (<code className="font-mono text-sm text-[#A3E635]">{resolvedVideoSrc}</code>).
                       </p>
-                      {videoError && (
-                        <button
-                          onClick={() => {
-                            setVideoError(false)
-                            bumpStream()
-                          }}
-                          className="mt-1 rounded-xl border border-cyan-400/40 bg-cyan-500/20 px-4 py-2 text-xs font-extrabold text-cyan-200 hover:bg-cyan-500/30"
-                        >
-                          Reconnect Stream
-                        </button>
-                      )}
+                      <button
+                        onClick={() => {
+                          setVideoError(false)
+                          bumpStream()
+                        }}
+                        className="neu-btn-lime inline-flex items-center gap-2.5 rounded-2xl px-6 py-3 text-base font-black"
+                      >
+                        <RefreshCw size={19} /> Reconnect Stream
+                      </button>
                     </div>
                   )}
                 </div>
 
-                {/* Hardware Gate Control Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/15 bg-slate-950 px-5 py-3.5">
-                  <div className="flex items-center gap-3">
-                    <span className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
-                      Gate Barrier Status:
+                {/* Barrier Controls Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-4 border-t border-[#E2E8F0] bg-[#F6F8FB] px-6 py-4">
+                  <div className="flex items-center gap-3.5">
+                    <span className="text-base font-extrabold uppercase tracking-wide text-[#475569]">
+                      Gate Barrier:
                     </span>
                     <StatusPill
                       tone={
                         gateState === 'LOCKDOWN'
-                          ? 'red'
+                          ? 'dark'
                           : gateState === 'AUTO'
-                            ? 'cyan'
-                            : 'green'
+                            ? 'gray'
+                            : 'solid-lime'
                       }
+                      pulse={gateState === 'LOCKDOWN'}
                     >
                       {gateState.replace('_', ' ')}
                     </StatusPill>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-3">
                     <button
-                      onClick={() => triggerGateAction('ENTRY_OPEN', 'Entry Boom Barrier Opened')}
-                      className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/20 px-4 py-2 text-xs font-extrabold text-emerald-200 transition hover:bg-emerald-500/30"
+                      onClick={() => triggerGateAction('ENTRY_OPEN', 'Entry Barrier Opened')}
+                      className="neu-btn-lime inline-flex items-center gap-2 rounded-2xl px-5 py-2.5 text-base font-black"
                     >
-                      <Unlock size={15} /> Open Entry
+                      <Unlock size={18} /> Open Entry
                     </button>
                     <button
-                      onClick={() => triggerGateAction('EXIT_OPEN', 'Exit Boom Barrier Opened')}
-                      className="inline-flex items-center gap-2 rounded-xl border border-sky-400/40 bg-sky-500/20 px-4 py-2 text-xs font-extrabold text-sky-200 transition hover:bg-sky-500/30"
+                      onClick={() => triggerGateAction('EXIT_OPEN', 'Exit Barrier Opened')}
+                      className="neu-btn inline-flex items-center gap-2 rounded-2xl px-5 py-2.5 text-base font-extrabold text-[#14171D]"
                     >
-                      <Unlock size={15} /> Open Exit
+                      <Unlock size={18} className="text-[#65A30D]" /> Open Exit
                     </button>
                     <button
                       onClick={() =>
                         triggerGateAction(
                           gateState === 'LOCKDOWN' ? 'AUTO' : 'LOCKDOWN',
-                          gateState === 'LOCKDOWN' ? 'Restored Automatic AI Mode' : 'EMERGENCY LOCKDOWN ACTIVATED'
+                          gateState === 'LOCKDOWN'
+                            ? 'Restored Automatic AI Control'
+                            : 'EMERGENCY LOCKDOWN ACTIVATED'
                         )
                       }
-                      className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs font-extrabold transition ${
-                        gateState === 'LOCKDOWN'
-                          ? 'border-cyan-400/50 bg-cyan-500/25 text-cyan-200'
-                          : 'border-rose-400/40 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
-                      }`}
+                      className={`${
+                        gateState === 'LOCKDOWN' ? 'neu-btn-lime' : 'neu-btn-dark'
+                      } inline-flex items-center gap-2 rounded-2xl px-5 py-2.5 text-base font-extrabold`}
                     >
-                      <Lock size={15} /> {gateState === 'LOCKDOWN' ? 'Release Lockdown' : 'Emergency Lockdown'}
+                      <Lock size={18} className={gateState === 'LOCKDOWN' ? '' : 'text-[#A3E635]'} />
+                      {gateState === 'LOCKDOWN' ? 'Release Lockdown' : 'Lockdown'}
                     </button>
                   </div>
                 </div>
               </section>
-            </div>
 
-            {/* RIGHT COLUMN (500px WIDE): LATEST SPOTLIGHT + HIGH-VISIBILITY LIVE CAPTURES */}
-            <div className="flex flex-col gap-5">
-              {/* HERO SPOTLIGHT: MOST RECENT CAPTURE */}
-              <section className="relative overflow-hidden rounded-2xl border border-cyan-400/35 bg-gradient-to-br from-cyan-500/15 via-[#0B1224] to-[#080D19] p-5 shadow-[0_12px_35px_-10px_rgba(34,211,238,0.3)]">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Sparkles size={16} className="text-cyan-300" />
-                    <span className="text-xs font-extrabold uppercase tracking-widest text-cyan-200">
-                      Latest Vehicle Capture
-                    </span>
-                  </div>
-                  {latestEvent && (
-                    <StatusPill tone={latestEvent.direction === 'ENTRY' ? 'green' : latestEvent.direction === 'EXIT' ? 'cyan' : 'amber'}>
-                      {latestEvent.direction === 'ENTRY'
-                        ? 'IN · ENTRY'
-                        : latestEvent.direction === 'EXIT'
-                          ? 'OUT · EXIT'
-                          : 'UNKNOWN'}
-                    </StatusPill>
-                  )}
-                </div>
-
-                {latestEvent ? (
-                  <div
-                    onClick={() => setInspectedEvent(latestEvent)}
-                    className="mt-4 flex cursor-pointer items-center gap-4 rounded-xl border border-white/15 bg-black/50 p-3.5 transition hover:border-cyan-400/50"
-                  >
-                    <PlateThumbnail src={latestEvent.crop_image} alt={latestEvent.plate} size="md" />
-                    <div className="min-w-0 flex-1">
-                      <SriLankanPlate plate={latestEvent.plate} size="lg" />
-                      <div className="mt-2.5 flex flex-wrap items-center gap-2.5 text-xs font-bold text-slate-200">
-                        <span className="font-mono text-cyan-300">{latestEvent.time}</span>
-                        <span>•</span>
-                        <span>{latestEvent.camera}</span>
-                        <span>•</span>
-                        <StatusPill tone={latestEvent.registration === 'Registered' ? 'green' : 'red'}>
-                          {latestEvent.registration}
-                        </StatusPill>
-                      </div>
+              {/* RIGHT: BIGGER, WIDER, COLOR-BALANCED SOFT SURFACE CAPTURE SIDEBAR */}
+              <div className="flex flex-col gap-5">
+                {/* LATEST GATE CAPTURE (DARK CHARCOAL + LIME HERO CARD — POPS INSTANTLY) */}
+                <section className="neu-card-dark uoc-fade-in rounded-3xl p-6 text-white">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <span className="h-3 w-3 animate-pulse rounded-full bg-[#A3E635]" />
+                      <h3 className="text-lg font-black uppercase tracking-wider text-[#A3E635]">
+                        Latest Gate Capture
+                      </h3>
                     </div>
-                  </div>
-                ) : (
-                  <div className="mt-4 rounded-xl border border-white/10 bg-black/40 p-5 text-center text-sm font-medium text-slate-300">
-                    Waiting for incoming vehicles at the gate...
-                  </div>
-                )}
-              </section>
-
-              {/* STREAM VIEW SWITCHER */}
-              <div className="flex items-center justify-between rounded-2xl border border-white/15 bg-[#080E1C] p-2">
-                {(
-                  [
-                    { id: 'SPLIT', label: 'Split IN / OUT' },
-                    { id: 'ALL', label: `All (${events.length})` },
-                    { id: 'ALERTS', label: `Alerts (${alertEvents.length})` },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    onClick={() => setStreamTab(tab.id)}
-                    className={`flex-1 rounded-xl py-2 text-xs font-extrabold tracking-wide transition ${
-                      streamTab === tab.id
-                        ? 'bg-cyan-400 text-slate-950 shadow-[0_0_16px_rgba(34,211,238,0.4)]'
-                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* STREAM PANELS */}
-              {streamTab === 'SPLIT' ? (
-                <div className="flex flex-1 flex-col gap-5">
-                  {/* IN — ENTRY CAPTURES */}
-                  <section className="flex h-[340px] flex-col overflow-hidden rounded-2xl border border-emerald-400/35 bg-[#080E1C] shadow-[0_10px_30px_-12px_rgba(16,185,129,0.3)]">
-                    <div className="flex items-center justify-between border-b border-emerald-400/25 bg-gradient-to-r from-emerald-500/20 to-transparent px-4 py-3.5">
-                      <div className="flex items-center gap-2.5">
-                        <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-400/20 text-emerald-300">
-                          <LogIn size={17} />
-                        </span>
-                        <h3 className="text-sm font-extrabold uppercase tracking-wider text-emerald-200">
-                          IN — Entry Captures
-                        </h3>
-                      </div>
-                      <span className="rounded-xl bg-emerald-400 px-3 py-1 font-mono text-sm font-black text-slate-950">
-                        {inEvents.length}
-                      </span>
-                    </div>
-                    <div className="flex-1 overflow-y-auto">
-                      {inEvents.length === 0 ? (
-                        <div className="flex h-full items-center justify-center p-6 text-sm font-medium text-slate-400">
-                          No entry captures yet.
-                        </div>
-                      ) : (
-                        inEvents.map((event) => (
-                          <CaptureRowCard key={event.id} event={event} onSelect={setInspectedEvent} />
-                        ))
-                      )}
-                    </div>
-                  </section>
-
-                  {/* OUT — EXIT CAPTURES */}
-                  <section className="flex h-[340px] flex-col overflow-hidden rounded-2xl border border-sky-400/35 bg-[#080E1C] shadow-[0_10px_30px_-12px_rgba(56,189,248,0.3)]">
-                    <div className="flex items-center justify-between border-b border-sky-400/25 bg-gradient-to-r from-sky-500/20 to-transparent px-4 py-3.5">
-                      <div className="flex items-center gap-2.5">
-                        <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-400/20 text-sky-300">
-                          <LogOut size={17} />
-                        </span>
-                        <h3 className="text-sm font-extrabold uppercase tracking-wider text-sky-200">
-                          OUT — Exit Captures
-                        </h3>
-                      </div>
-                      <span className="rounded-xl bg-sky-400 px-3 py-1 font-mono text-sm font-black text-slate-950">
-                        {outEvents.length}
-                      </span>
-                    </div>
-                    <div className="flex-1 overflow-y-auto">
-                      {outEvents.length === 0 ? (
-                        <div className="flex h-full items-center justify-center p-6 text-sm font-medium text-slate-400">
-                          No exit captures yet.
-                        </div>
-                      ) : (
-                        outEvents.map((event) => (
-                          <CaptureRowCard key={event.id} event={event} onSelect={setInspectedEvent} />
-                        ))
-                      )}
-                    </div>
-                  </section>
-                </div>
-              ) : (
-                <section className="flex h-[700px] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C]">
-                  <div className="border-b border-white/15 bg-slate-950/80 px-4 py-3.5">
-                    <h3 className="text-sm font-extrabold uppercase tracking-wider text-white">
-                      {streamTab === 'ALL' ? 'Unified Chronological Stream' : 'Unregistered Security Alerts'}
-                    </h3>
-                  </div>
-                  <div className="flex-1 overflow-y-auto">
-                    {(streamTab === 'ALL' ? events : alertEvents).length === 0 ? (
-                      <div className="flex h-full items-center justify-center p-6 text-sm font-medium text-slate-400">
-                        No records in this view yet.
-                      </div>
-                    ) : (
-                      (streamTab === 'ALL' ? events : alertEvents).map((event) => (
-                        <CaptureRowCard key={event.id} event={event} onSelect={setInspectedEvent} />
-                      ))
+                    {latestEvent && (
+                      <StatusPill
+                        tone={
+                          latestEvent.direction === 'ENTRY'
+                            ? 'solid-lime'
+                            : latestEvent.direction === 'EXIT'
+                              ? 'gray'
+                              : 'dark'
+                        }
+                      >
+                        {latestEvent.direction === 'ENTRY'
+                          ? 'IN · ENTRY'
+                          : latestEvent.direction === 'EXIT'
+                            ? 'OUT · EXIT'
+                            : 'UNKNOWN'}
+                      </StatusPill>
                     )}
                   </div>
+
+                  {latestEvent ? (
+                    <div
+                      onClick={() => setInspectedEvent(latestEvent)}
+                      className="neu-inset-dark mt-5 flex cursor-pointer flex-wrap items-center gap-5 rounded-2xl p-5 transition hover:border-[#A3E635]/60 sm:flex-nowrap"
+                    >
+                      <PlateThumbnail
+                        src={latestEvent.crop_image}
+                        alt={latestEvent.plate}
+                        size="lg"
+                        darkFrame
+                      />
+                      <div className="min-w-0 flex-1 space-y-3.5">
+                        <SriLankanPlate plate={latestEvent.plate} size="lg" />
+                        <div className="flex flex-wrap items-center gap-3 text-base font-semibold text-[#CBD5E1]">
+                          <span className="font-mono font-extrabold text-white">
+                            {latestEvent.shortTime}
+                          </span>
+                          <span className="text-[#475569]">·</span>
+                          <span>{latestEvent.camera}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <StatusPill
+                            tone={latestEvent.registration === 'Registered' ? 'solid-lime' : 'dark'}
+                          >
+                            {latestEvent.registration}
+                          </StatusPill>
+                          {latestEvent.confidence !== undefined && (
+                            <span className="font-mono text-base font-black text-[#A3E635]">
+                              {latestEvent.confidence.toFixed(1)}% OCR
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="neu-inset-dark mt-5 rounded-2xl border border-dashed border-white/15 p-8 text-center text-lg font-semibold text-[#94A3B8]">
+                      Waiting for vehicle detection at campus gate...
+                    </div>
+                  )}
                 </section>
-              )}
+
+                {/* BIG SCULPTED STREAM FILTER TABS */}
+                <div className="neu-inset grid grid-cols-5 gap-2 rounded-2xl p-2">
+                  {(
+                    [
+                      { id: 'SPLIT', label: 'IN + OUT' },
+                      { id: 'IN', label: `IN (${inEvents.length})` },
+                      { id: 'OUT', label: `OUT (${outEvents.length})` },
+                      { id: 'ALL', label: `All (${events.length})` },
+                      { id: 'ALERTS', label: `Alerts (${alertEvents.length})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      onClick={() => setStreamTab(tab.id)}
+                      className={`rounded-xl px-2.5 py-3 text-sm font-extrabold transition duration-200 sm:text-base ${
+                        streamTab === tab.id
+                          ? 'bg-[#A3E635] text-[#14171D] shadow-[0_6px_16px_rgba(132,204,22,0.38)]'
+                          : 'text-[#334155] hover:bg-white/80 hover:text-[#14171D]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* BIG STACKED IN / OUT PANELS */}
+                {streamTab === 'SPLIT' ? (
+                  <div className="space-y-5">
+                    {/* IN — CAMPUS ENTRY (FRESH LIME-MINT HEADER + CRISP WHITE FEED) */}
+                    <section className="neu-card flex h-[410px] flex-col overflow-hidden rounded-3xl">
+                      <div className="flex items-center justify-between border-b border-[#BEF264] bg-gradient-to-r from-[#ECFCCB] via-[#E4FAAD] to-[#D9F99D] px-6 py-4">
+                        <div className="flex items-center gap-3">
+                          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#14171D] text-[#A3E635]">
+                            <LogIn size={20} />
+                          </span>
+                          <h3 className="text-lg font-black uppercase tracking-wide text-[#14171D]">
+                            IN · Campus Entry
+                          </h3>
+                        </div>
+                        <span className="rounded-xl bg-[#14171D] px-3.5 py-1 font-mono text-base font-black text-[#A3E635]">
+                          {inEvents.length}
+                        </span>
+                      </div>
+                      <div className="flex-1 overflow-y-auto bg-white">
+                        {inEvents.length === 0 ? (
+                          <div className="flex h-full items-center justify-center p-8 text-lg font-semibold text-[#64748B]">
+                            No inbound vehicles recorded yet.
+                          </div>
+                        ) : (
+                          inEvents.map((event) => (
+                            <CaptureRowCard
+                              key={event.id}
+                              event={event}
+                              onSelect={setInspectedEvent}
+                            />
+                          ))
+                        )}
+                      </div>
+                    </section>
+
+                    {/* OUT — CAMPUS EXIT (CHARCOAL HEADER + LIME ACCENT + CRISP WHITE FEED) */}
+                    <section className="neu-card flex h-[410px] flex-col overflow-hidden rounded-3xl">
+                      <div className="flex items-center justify-between bg-[#171A21] px-6 py-4 text-white">
+                        <div className="flex items-center gap-3">
+                          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#A3E635] text-[#14171D]">
+                            <LogOut size={20} />
+                          </span>
+                          <h3 className="text-lg font-black uppercase tracking-wide text-white">
+                            OUT · Campus Exit
+                          </h3>
+                        </div>
+                        <span className="rounded-xl bg-[#A3E635] px-3.5 py-1 font-mono text-base font-black text-[#14171D]">
+                          {outEvents.length}
+                        </span>
+                      </div>
+                      <div className="flex-1 overflow-y-auto bg-white">
+                        {outEvents.length === 0 ? (
+                          <div className="flex h-full items-center justify-center p-8 text-lg font-semibold text-[#64748B]">
+                            No outbound vehicles recorded yet.
+                          </div>
+                        ) : (
+                          outEvents.map((event) => (
+                            <CaptureRowCard
+                              key={event.id}
+                              event={event}
+                              onSelect={setInspectedEvent}
+                            />
+                          ))
+                        )}
+                      </div>
+                    </section>
+                  </div>
+                ) : (
+                  <section className="neu-card flex h-[840px] flex-col overflow-hidden rounded-3xl">
+                    <div className="flex items-center justify-between bg-[#171A21] px-6 py-4 text-white">
+                      <h3 className="text-lg font-black uppercase tracking-wide text-[#A3E635]">
+                        {streamTab === 'IN'
+                          ? 'IN · Full Campus Entry Feed'
+                          : streamTab === 'OUT'
+                            ? 'OUT · Full Campus Exit Feed'
+                            : streamTab === 'ALL'
+                              ? 'All Chronological Gate Captures'
+                              : 'Unregistered Security Alerts'}
+                      </h3>
+                      <span className="rounded-xl bg-[#A3E635] px-3.5 py-1 font-mono text-base font-black text-[#14171D]">
+                        {
+                          (streamTab === 'IN'
+                            ? inEvents
+                            : streamTab === 'OUT'
+                              ? outEvents
+                              : streamTab === 'ALL'
+                                ? events
+                                : alertEvents
+                          ).length
+                        }{' '}
+                        records
+                      </span>
+                    </div>
+                    <div className="flex-1 overflow-y-auto bg-white">
+                      {(streamTab === 'IN'
+                        ? inEvents
+                        : streamTab === 'OUT'
+                          ? outEvents
+                          : streamTab === 'ALL'
+                            ? events
+                            : alertEvents
+                      ).length === 0 ? (
+                        <div className="flex h-full items-center justify-center p-8 text-lg font-semibold text-[#64748B]">
+                          No captures in this view yet.
+                        </div>
+                      ) : (
+                        (streamTab === 'IN'
+                          ? inEvents
+                          : streamTab === 'OUT'
+                            ? outEvents
+                            : streamTab === 'ALL'
+                              ? events
+                              : alertEvents
+                        ).map((event) => (
+                          <CaptureRowCard
+                            key={event.id}
+                            event={event}
+                            onSelect={setInspectedEvent}
+                          />
+                        ))
+                      )}
+                    </div>
+                  </section>
+                )}
+              </div>
             </div>
-          </div>
+          </>
         )}
 
-        {/* ==================== VEHICLE EVENTS PAGE ==================== */}
+        {/* ==================== VEHICLE EVENTS LEDGER ==================== */}
         {activePage === 'Vehicle Events' && (
-          <section className="overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C]">
-            <div className="flex flex-col gap-4 border-b border-white/15 p-6 md:flex-row md:items-center md:justify-between">
+          <section className="neu-card uoc-fade-in overflow-hidden rounded-3xl">
+            <div className="flex flex-col gap-4 border-b border-[#E2E8F0] bg-white p-7 md:flex-row md:items-center md:justify-between">
               <div>
-                <h2 className="text-lg font-extrabold text-white">Master Vehicle Event Ledger</h2>
-                <p className="mt-1 text-sm text-slate-300">Click any row to inspect plate crop or authorize vehicle.</p>
+                <h2 className="text-2xl font-black text-[#14171D]">Campus Gate Event Ledger</h2>
+                <p className="mt-1 text-base text-[#64748B]">
+                  Click any row to inspect plate crop or authorize vehicle.
+                </p>
               </div>
               <div className="flex flex-wrap gap-3">
                 <div className="relative">
-                  <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <Search
+                    size={19}
+                    className="absolute left-4 top-1/2 -translate-y-1/2 text-[#65A30D]"
+                  />
                   <input
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Search plate, event ID..."
-                    className="w-full rounded-xl border border-white/20 bg-slate-950 py-2.5 pl-10 pr-4 text-sm text-white outline-none focus:border-cyan-400 sm:w-72"
+                    placeholder="Search plate, ID, gate..."
+                    className="neu-inset w-full rounded-2xl py-3 pl-11 pr-4 text-base font-bold text-[#14171D] outline-none placeholder:text-[#94A3B8] focus:ring-2 focus:ring-[#A3E635] sm:w-80"
                   />
                 </div>
                 <select
                   value={directionFilter}
                   onChange={(e) => setDirectionFilter(e.target.value)}
-                  className="rounded-xl border border-white/20 bg-slate-950 px-4 py-2.5 text-sm font-bold text-white outline-none focus:border-cyan-400"
+                  className="neu-inset rounded-2xl px-4 py-3 text-base font-bold text-[#14171D] outline-none"
                 >
                   <option>All directions</option>
                   <option>ENTRY</option>
@@ -1315,69 +1963,93 @@ export default function App() {
                 </select>
                 <button
                   onClick={exportEvents}
-                  className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-slate-900 px-4 py-2.5 text-sm font-bold text-white hover:bg-slate-800"
+                  className="neu-btn-lime inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-base font-black"
                 >
-                  <Download size={16} /> Export CSV
+                  <Download size={18} /> Export CSV
                 </button>
               </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[960px] text-left">
-                <thead className="bg-slate-950 text-xs font-extrabold uppercase tracking-wider text-slate-300">
+
+            <div className="overflow-x-auto bg-white">
+              <table className="w-full min-w-[1040px] text-left">
+                <thead className="bg-[#171A21] text-sm font-extrabold uppercase tracking-wider text-[#A3E635]">
                   <tr>
-                    {['Plate Crop', 'Event / Time', 'Number Plate', 'Camera / Node', 'Confidence', 'Direction', 'Status', 'Action'].map(
-                      (label) => (
-                        <th key={label} className="px-5 py-4">
-                          {label}
-                        </th>
-                      )
-                    )}
+                    {[
+                      'Plate Crop',
+                      'Event / Timestamp',
+                      'License Plate',
+                      'Gate / Node',
+                      'OCR Conf',
+                      'Direction',
+                      'Status',
+                      'Action',
+                    ].map((label) => (
+                      <th key={label} className="px-6 py-4.5">
+                        {label}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-white/10">
+                <tbody className="divide-y divide-[#E2E8F0]">
                   {filteredEvents.map((event) => (
                     <tr
                       key={event.id}
                       onClick={() => setInspectedEvent(event)}
-                      className="cursor-pointer transition hover:bg-white/[0.05]"
+                      className="cursor-pointer transition hover:bg-[#F4FCE3]"
                     >
-                      <td className="px-5 py-4">
+                      <td className="px-6 py-4">
                         <PlateThumbnail src={event.crop_image} alt={event.plate} size="sm" />
                       </td>
-                      <td className="px-5 py-4">
-                        <div className="font-mono text-sm font-bold text-white">{event.id}</div>
-                        <div className="mt-0.5 text-xs font-medium text-slate-300">{event.time}</div>
+                      <td className="px-6 py-4">
+                        <div className="font-mono text-base font-black text-[#14171D]">
+                          #{event.id}
+                        </div>
+                        <div className="mt-0.5 text-sm font-medium text-[#64748B]">
+                          {event.time}
+                        </div>
                       </td>
-                      <td className="px-5 py-4">
+                      <td className="px-6 py-4">
                         <SriLankanPlate plate={event.plate} size="sm" />
                       </td>
-                      <td className="px-5 py-4">
-                        <div className="text-sm font-bold text-white">{event.camera}</div>
-                        <div className="mt-0.5 font-mono text-xs text-slate-300">{event.device}</div>
+                      <td className="px-6 py-4">
+                        <div className="text-base font-bold text-[#14171D]">{event.camera}</div>
+                        <div className="mt-0.5 font-mono text-sm text-[#64748B]">
+                          {event.device}
+                        </div>
                       </td>
-                      <td className="px-5 py-4 font-mono text-sm font-bold text-cyan-300">
+                      <td className="px-6 py-4 font-mono text-lg font-black text-[#4D7C0F]">
                         {event.confidence !== undefined
                           ? `${event.confidence.toFixed(1)}%`
-                          : 'N/A'}
+                          : 'DB Sync'}
                       </td>
-                      <td className="px-5 py-4">
-                        <StatusPill tone={event.direction === 'ENTRY' ? 'green' : event.direction === 'EXIT' ? 'cyan' : 'amber'}>
+                      <td className="px-6 py-4">
+                        <StatusPill
+                          tone={
+                            event.direction === 'ENTRY'
+                              ? 'solid-lime'
+                              : event.direction === 'EXIT'
+                                ? 'gray'
+                                : 'dark'
+                          }
+                        >
                           {event.direction}
                         </StatusPill>
                       </td>
-                      <td className="px-5 py-4">
-                        <StatusPill tone={event.registration === 'Registered' ? 'green' : 'red'}>
+                      <td className="px-6 py-4">
+                        <StatusPill
+                          tone={event.registration === 'Registered' ? 'lime' : 'dark'}
+                        >
                           {event.registration}
                         </StatusPill>
                       </td>
-                      <td className="px-5 py-4">
+                      <td className="px-6 py-4">
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation()
                             setInspectedEvent(event)
                           }}
-                          className="rounded-xl border border-white/20 bg-white/5 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-white/15"
+                          className="neu-btn rounded-xl px-4 py-2 text-base font-extrabold text-[#14171D]"
                         >
                           Inspect
                         </button>
@@ -1387,31 +2059,35 @@ export default function App() {
                 </tbody>
               </table>
               {filteredEvents.length === 0 && (
-                <div className="p-12 text-center text-base font-medium text-slate-400">No vehicle events match your search.</div>
+                <div className="p-14 text-center text-lg font-semibold text-[#64748B]">
+                  No vehicle events match your filters.
+                </div>
               )}
             </div>
           </section>
         )}
 
-        {/* ==================== SECURITY ALERTS PAGE ==================== */}
+        {/* ==================== SECURITY ALERTS ==================== */}
         {activePage === 'Security Alerts' && (
-          <section className="overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C]">
-            <div className="flex flex-col gap-4 border-b border-white/15 p-6 sm:flex-row sm:items-center sm:justify-between">
+          <section className="neu-card uoc-fade-in overflow-hidden rounded-3xl">
+            <div className="flex flex-col gap-4 border-b border-[#E2E8F0] bg-white p-7 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h2 className="text-lg font-extrabold text-white">Security Alert Triage Queue</h2>
-                <p className="mt-1 text-sm text-slate-300">Review unauthorized plates or approve valid campus vehicles.</p>
+                <h2 className="text-2xl font-black text-[#14171D]">Campus Security Alert Triage</h2>
+                <p className="mt-1 text-base text-[#64748B]">
+                  Review unregistered entries or authorize vehicles directly in PostgreSQL.
+                </p>
               </div>
               <div className="flex flex-wrap gap-3">
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Search alerts..."
-                  className="rounded-xl border border-white/20 bg-slate-950 px-4 py-2.5 text-sm text-white outline-none focus:border-cyan-400"
+                  className="neu-inset rounded-2xl px-4 py-3 text-base font-bold text-[#14171D] outline-none placeholder:text-[#94A3B8] focus:ring-2 focus:ring-[#A3E635]"
                 />
                 <select
                   value={alertFilter}
                   onChange={(e) => setAlertFilter(e.target.value)}
-                  className="rounded-xl border border-white/20 bg-slate-950 px-4 py-2.5 text-sm font-bold text-white outline-none"
+                  className="neu-inset rounded-2xl px-4 py-3 text-base font-bold text-[#14171D] outline-none"
                 >
                   <option>All alerts</option>
                   <option>Open</option>
@@ -1420,103 +2096,166 @@ export default function App() {
                 </select>
               </div>
             </div>
-            <div className="divide-y divide-white/10">
+
+            <div className="divide-y divide-[#E2E8F0] bg-white">
               {filteredAlerts.map((alert) => {
-                const nowAuthorized = whitelistSet.has(normalizePlate(alert.plate))
+                const nowAuthorized = Boolean(whitelistLookup[normalizePlate(alert.plate)])
                 return (
-                  <div key={alert.id} className="flex flex-col gap-4 p-6 sm:flex-row sm:items-center">
+                  <div
+                    key={alert.id}
+                    className="flex flex-col gap-4 p-6 transition hover:bg-[#F4FCE3]/80 sm:flex-row sm:items-center"
+                  >
                     <span
-                      className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border ${
+                      className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl shadow-sm ${
                         nowAuthorized
-                          ? 'border-emerald-400/40 bg-emerald-400/15 text-emerald-300'
-                          : 'border-rose-400/40 bg-rose-500/20 text-rose-300'
+                          ? 'bg-[#A3E635] text-[#14171D]'
+                          : 'bg-[#171A21] text-[#A3E635]'
                       }`}
                     >
-                      {nowAuthorized ? <ShieldCheck size={24} /> : <AlertTriangle size={24} />}
+                      {nowAuthorized ? <ShieldCheck size={26} /> : <AlertTriangle size={26} />}
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-3">
                         <SriLankanPlate plate={alert.plate} size="sm" />
-                        <h3 className="text-base font-bold text-white">{alert.title}</h3>
-                        <StatusPill tone={nowAuthorized ? 'green' : 'red'}>
-                          {nowAuthorized ? 'Now Authorized' : `${alert.severity} Priority`}
+                        <h3 className="text-lg font-black text-[#14171D]">{alert.title}</h3>
+                        <StatusPill tone={nowAuthorized ? 'lime' : 'dark'}>
+                          {nowAuthorized ? 'Whitelisted' : `${alert.severity} Priority`}
                         </StatusPill>
                       </div>
-                      <p className="mt-2 text-sm text-slate-300">{alert.description}</p>
-                      <p className="mt-1 font-mono text-xs text-slate-400">
-                        {alert.id} · {alert.time} · Status: {alert.status}
+                      <p className="mt-2 text-base font-medium text-[#334155]">
+                        {alert.description}
+                      </p>
+                      <p className="mt-1 font-mono text-sm font-bold text-[#64748B]">
+                        Alert #{alert.id} · {alert.time} · Status: {alert.status}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-3">
                       {!nowAuthorized && (
                         <button
-                          onClick={() => addPlateToWhitelist(alert.plate, 'Approved via Alert Triage', 'Gate Pass')}
-                          className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/20 px-4 py-2.5 text-xs font-extrabold text-emerald-200 hover:bg-emerald-500/30"
+                          disabled={vehicleActionBusy}
+                          onClick={() => addPlateToWhitelist(alert.plate, 'car')}
+                          className="neu-btn-lime inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-base font-black disabled:opacity-60"
                         >
-                          <Check size={16} /> Whitelist
+                          <Check size={18} /> Whitelist
                         </button>
                       )}
                       <button
                         onClick={() => setSelectedAlert(alert)}
-                        className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-white/20"
+                        className="neu-btn-dark inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-base font-extrabold"
                       >
-                        <Eye size={16} /> Review
+                        <Eye size={18} className="text-[#A3E635]" /> Review
                       </button>
                     </div>
                   </div>
                 )
               })}
               {filteredAlerts.length === 0 && (
-                <div className="p-12 text-center text-base font-medium text-slate-400">No security alerts match your filters.</div>
+                <div className="p-14 text-center text-lg font-semibold text-[#64748B]">
+                  No security alerts match your filters.
+                </div>
               )}
             </div>
           </section>
         )}
 
-        {/* ==================== VEHICLE HISTORY PAGE ==================== */}
+        {/* ==================== VEHICLE HISTORY / PLATE AUDIT ==================== */}
         {activePage === 'Vehicle History' && (
-          <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
+          <section className="neu-card uoc-fade-in rounded-3xl p-7">
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
               <div>
-                <h2 className="text-lg font-extrabold text-white">License Plate Audit &amp; History</h2>
-                <p className="mt-1 text-sm text-slate-300">Search any vehicle number plate to inspect entry/exit logs.</p>
+                <h2 className="text-2xl font-black text-[#14171D]">
+                  License Plate Audit &amp; Movement Trail
+                </h2>
+                <p className="mt-1 text-base text-[#64748B]">
+                  Filter recent logs live or query complete PostgreSQL history by exact plate.
+                </p>
               </div>
-              <div className="relative w-full sm:w-96">
-                <Search size={18} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                <input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Enter plate (e.g. CAF 3688)..."
-                  className="w-full rounded-xl border border-white/20 bg-slate-950 py-3 pl-11 pr-4 text-sm text-white outline-none focus:border-cyan-400"
-                />
-              </div>
+              <form
+                onSubmit={handleDbHistorySearch}
+                className="flex w-full flex-wrap items-center gap-2.5 sm:w-auto"
+              >
+                <div className="relative flex-1 sm:w-80">
+                  <Search
+                    size={20}
+                    className="absolute left-4 top-1/2 -translate-y-1/2 text-[#65A30D]"
+                  />
+                  <input
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Enter plate number..."
+                    className="neu-inset w-full rounded-2xl py-3.5 pl-12 pr-4 text-base font-bold text-[#14171D] outline-none placeholder:text-[#94A3B8] focus:ring-2 focus:ring-[#A3E635]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={dbHistoryLoading}
+                  className="neu-btn-lime inline-flex items-center gap-2 rounded-2xl px-5 py-3.5 text-base font-black disabled:opacity-60"
+                >
+                  <Search size={18} /> {dbHistoryLoading ? 'Searching...' : 'Search DB'}
+                </button>
+                {dbHistory !== null && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDbHistory(null)
+                      setDbHistoryPlate('')
+                      setSearch('')
+                    }}
+                    className="neu-btn rounded-2xl px-4 py-3.5 text-base font-extrabold text-[#14171D]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </form>
             </div>
-            {filteredEvents.length === 0 ? (
-              <div className="mt-6 rounded-2xl border border-white/10 bg-slate-950/60 p-12 text-center text-base font-medium text-slate-400">
-                No matching license plate history found.
+
+            {dbHistory !== null && (
+              <div className="neu-card-mint mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5">
+                <span className="text-base font-extrabold text-[#14171D]">
+                  Database History for <span className="font-mono">{dbHistoryPlate}</span> ·{' '}
+                  {dbHistory.length} total event(s)
+                </span>
+                <StatusPill tone="lime">PostgreSQL Archive</StatusPill>
+              </div>
+            )}
+
+            {displayedHistoryEvents.length === 0 ? (
+              <div className="neu-inset mt-7 rounded-2xl p-14 text-center text-lg font-semibold text-[#64748B]">
+                No matching license plate records found.
               </div>
             ) : (
-              <div className="mt-6 grid gap-4 md:grid-cols-2">
-                {filteredEvents.map((event) => (
+              <div className="mt-7 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                {displayedHistoryEvents.map((event) => (
                   <div
                     key={event.id}
                     onClick={() => setInspectedEvent(event)}
-                    className="flex cursor-pointer items-center justify-between gap-4 rounded-2xl border border-white/15 bg-slate-950/70 p-4 transition hover:border-cyan-400/50"
+                    className="neu-card neu-card-hover flex cursor-pointer items-center justify-between gap-4 rounded-2xl p-5"
                   >
                     <div className="flex items-center gap-4">
-                      <PlateThumbnail src={event.crop_image} alt={event.plate} />
+                      <PlateThumbnail src={event.crop_image} alt={event.plate} size="sm" />
                       <div>
-                        <SriLankanPlate plate={event.plate} size="md" />
-                        <div className="mt-2 font-mono text-xs font-semibold text-slate-300">
-                          {event.id} · {event.time} · {event.camera}
+                        <SriLankanPlate plate={event.plate} size="sm" />
+                        <div className="mt-2 font-mono text-base font-extrabold text-[#14171D]">
+                          #{event.id} · {event.shortTime}
                         </div>
+                        <div className="text-sm font-semibold text-[#64748B]">{event.camera}</div>
                       </div>
                     </div>
                     <div className="flex flex-col items-end gap-2">
-                      <StatusPill tone={event.direction === 'ENTRY' ? 'green' : event.direction === 'EXIT' ? 'cyan' : 'amber'}>
+                      <StatusPill
+                        tone={
+                          event.direction === 'ENTRY'
+                            ? 'solid-lime'
+                            : event.direction === 'EXIT'
+                              ? 'gray'
+                              : 'dark'
+                        }
+                      >
                         {event.direction}
                       </StatusPill>
-                      <StatusPill tone={event.registration === 'Registered' ? 'green' : 'red'}>
+                      <StatusPill
+                        tone={event.registration === 'Registered' ? 'lime' : 'dark'}
+                      >
                         {event.registration}
                       </StatusPill>
                     </div>
@@ -1527,12 +2266,12 @@ export default function App() {
           </section>
         )}
 
-        {/* ==================== ANALYTICS PAGE ==================== */}
+        {/* ==================== ANALYTICS ==================== */}
         {activePage === 'Analytics' && (
-          <div className="grid gap-6 xl:grid-cols-3">
-            <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
-              <h3 className="text-base font-extrabold text-white">Directional Gate Traffic</h3>
-              <p className="mt-1 text-xs text-slate-300">Real-time ENTRY vs EXIT ratio</p>
+          <div className="uoc-fade-in grid gap-5 xl:grid-cols-3">
+            <section className="neu-card rounded-3xl p-7">
+              <h3 className="text-xl font-black text-[#14171D]">Gate Flow Distribution</h3>
+              <p className="mt-1 text-base text-[#64748B]">Inbound vs Outbound vehicle ratio</p>
               {(() => {
                 const total = Math.max(metrics.entries + metrics.exits, 1)
                 const entryPct = Math.round((metrics.entries / total) * 100)
@@ -1541,38 +2280,51 @@ export default function App() {
                 const entryDash = (entryPct / 100) * circumference
 
                 return (
-                  <div className="mt-6 flex flex-col items-center">
-                    <div className="relative flex h-40 w-40 items-center justify-center">
+                  <div className="mt-7 flex flex-col items-center">
+                    <div className="neu-inset relative flex h-52 w-52 items-center justify-center rounded-full p-3">
                       <svg className="h-full w-full -rotate-90" viewBox="0 0 120 120">
-                        <circle cx="60" cy="60" r="52" fill="none" stroke="rgba(56,189,248,0.25)" strokeWidth="13" />
                         <circle
                           cx="60"
                           cy="60"
                           r="52"
                           fill="none"
-                          stroke="#34d399"
-                          strokeWidth="13"
+                          stroke="#171A21"
+                          strokeWidth="12"
+                        />
+                        <circle
+                          cx="60"
+                          cy="60"
+                          r="52"
+                          fill="none"
+                          stroke="#A3E635"
+                          strokeWidth="12"
                           strokeDasharray={`${entryDash} ${circumference}`}
                           strokeLinecap="round"
                         />
                       </svg>
                       <div className="absolute text-center">
-                        <div className="font-mono text-3xl font-black text-white">{events.length}</div>
-                        <div className="text-xs font-bold uppercase text-slate-300">Total</div>
+                        <div className="font-mono text-4xl font-black text-[#14171D]">
+                          {metrics.entries + metrics.exits}
+                        </div>
+                        <div className="text-sm font-extrabold uppercase tracking-wider text-[#4D7C0F]">
+                          Crossings
+                        </div>
                       </div>
                     </div>
 
-                    <div className="mt-6 grid w-full grid-cols-2 gap-3">
-                      <div className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-3.5">
-                        <div className="text-xs font-bold text-emerald-200">Entries (IN)</div>
-                        <div className="mt-1 font-mono text-2xl font-black text-white">
-                          {metrics.entries} <span className="text-sm font-normal">({entryPct}%)</span>
+                    <div className="mt-7 grid w-full grid-cols-2 gap-4">
+                      <div className="neu-card-mint rounded-2xl p-4">
+                        <div className="text-base font-extrabold text-[#365314]">Entries (IN)</div>
+                        <div className="mt-1 font-mono text-3xl font-black text-[#14171D]">
+                          {metrics.entries}{' '}
+                          <span className="text-base font-bold text-[#4D7C0F]">({entryPct}%)</span>
                         </div>
                       </div>
-                      <div className="rounded-xl border border-sky-400/30 bg-sky-500/10 p-3.5">
-                        <div className="text-xs font-bold text-sky-200">Exits (OUT)</div>
-                        <div className="mt-1 font-mono text-2xl font-black text-white">
-                          {metrics.exits} <span className="text-sm font-normal">({exitPct}%)</span>
+                      <div className="neu-card-dark rounded-2xl p-4 text-white">
+                        <div className="text-base font-extrabold text-[#A3E635]">Exits (OUT)</div>
+                        <div className="mt-1 font-mono text-3xl font-black text-white">
+                          {metrics.exits}{' '}
+                          <span className="text-base font-bold text-[#94A3B8]">({exitPct}%)</span>
                         </div>
                       </div>
                     </div>
@@ -1581,38 +2333,46 @@ export default function App() {
               })()}
             </section>
 
-            <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
-              <h3 className="text-base font-extrabold text-white">OCR Confidence Breakdown</h3>
-              <p className="mt-1 text-xs text-slate-300">
-                Recognition confidence data from {events.filter((e) => e.confidence !== undefined).length} captures
+            <section className="neu-card rounded-3xl p-7">
+              <h3 className="text-xl font-black text-[#14171D]">OCR Precision Breakdown</h3>
+              <p className="mt-1 text-base text-[#64748B]">
+                Across {events.filter((e) => e.confidence !== undefined).length} live edge captures
               </p>
-              <div className="mt-7 space-y-6">
+              <div className="mt-8 space-y-7">
                 {[
                   {
                     label: 'High Precision (80%+)',
-                    count: events.filter((e) => e.confidence !== undefined && e.confidence >= 80).length,
-                    color: 'bg-emerald-400',
+                    count: events.filter((e) => e.confidence !== undefined && e.confidence >= 80)
+                      .length,
+                    color: 'bg-[#A3E635]',
                   },
                   {
                     label: 'Standard Precision (50–79.9%)',
-                    count: events.filter((e) => e.confidence !== undefined && e.confidence >= 50 && e.confidence < 80).length,
-                    color: 'bg-cyan-400',
+                    count: events.filter(
+                      (e) =>
+                        e.confidence !== undefined && e.confidence >= 50 && e.confidence < 80
+                    ).length,
+                    color: 'bg-[#171A21]',
                   },
                   {
-                    label: 'Steep Angle / Motion Blur (<50%)',
-                    count: events.filter((e) => e.confidence !== undefined && e.confidence < 50).length,
-                    color: 'bg-amber-400',
+                    label: 'Steep Angle / Low Light (<50%)',
+                    count: events.filter((e) => e.confidence !== undefined && e.confidence < 50)
+                      .length,
+                    color: 'bg-[#94A3B8]',
                   },
                 ].map((item) => (
                   <div key={item.label}>
-                    <div className="mb-2 flex items-center justify-between text-sm font-bold">
-                      <span className="text-white">{item.label}</span>
-                      <span className="font-mono text-cyan-300">{item.count}</span>
+                    <div className="mb-2.5 flex items-center justify-between text-base font-extrabold">
+                      <span className="text-[#14171D]">{item.label}</span>
+                      <span className="font-mono text-lg text-[#4D7C0F]">{item.count}</span>
                     </div>
-                    <div className="h-3 overflow-hidden rounded-full bg-slate-800">
+                    <div className="neu-inset h-4 overflow-hidden rounded-full p-0.5">
                       <div
                         className={`h-full rounded-full transition-all duration-500 ${item.color}`}
-                        style={{ width: events.length > 0 ? `${(item.count / events.length) * 100}%` : '0%' }}
+                        style={{
+                          width:
+                            events.length > 0 ? `${(item.count / events.length) * 100}%` : '0%',
+                        }}
                       />
                     </div>
                   </div>
@@ -1620,26 +2380,32 @@ export default function App() {
               </div>
             </section>
 
-            <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
-              <h3 className="text-base font-extrabold text-white">Most Frequent Plates</h3>
-              <p className="mt-1 text-xs text-slate-300">Top recurring vehicles in current session</p>
-              <div className="mt-5 space-y-3">
+            <section className="neu-card-dark rounded-3xl p-7 text-white">
+              <h3 className="text-xl font-black text-white">Frequent Campus Vehicles</h3>
+              <p className="mt-1 text-base text-[#94A3B8]">Most recurring plates in active log</p>
+              <div className="mt-6 space-y-3.5">
                 {(() => {
-                  const counts = new Map<string, number>()
-                  events.forEach((e) => counts.set(e.plate, (counts.get(e.plate) || 0) + 1))
-                  const top = Array.from(counts.entries())
+                  const counts: NumberLookup = {}
+                  events.forEach((e) => {
+                    counts[e.plate] = (counts[e.plate] || 0) + 1
+                  })
+                  const top = Object.entries(counts)
                     .sort((a, b) => b[1] - a[1])
-                    .slice(0, 5)
+                    .slice(0, 6)
                   if (top.length === 0) {
-                    return <div className="py-10 text-center text-sm text-slate-400">Waiting for detections...</div>
+                    return (
+                      <div className="py-12 text-center text-lg text-[#94A3B8]">
+                        Waiting for vehicle detections...
+                      </div>
+                    )
                   }
                   return top.map(([plate, count]) => (
                     <div
                       key={plate}
-                      className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-950/70 px-4 py-3"
+                      className="neu-inset-dark flex items-center justify-between rounded-2xl px-4 py-3.5"
                     >
                       <SriLankanPlate plate={plate} size="sm" />
-                      <span className="rounded-lg bg-cyan-400/20 px-3 py-1 font-mono text-sm font-black text-cyan-300">
+                      <span className="rounded-xl bg-[#A3E635] px-3.5 py-1.5 font-mono text-base font-black text-[#14171D]">
                         {count}x
                       </span>
                     </div>
@@ -1650,186 +2416,394 @@ export default function App() {
           </div>
         )}
 
-        {/* ==================== WHITELIST / SETTINGS PAGE ==================== */}
+        {/* ==================== FLEET & EDGE CONFIG SETTINGS ==================== */}
         {activePage === 'Settings' && (
-          <div className="grid gap-6 lg:grid-cols-[420px_1fr]">
-            <section className="rounded-2xl border border-white/15 bg-[#080E1C] p-6">
-              <div className="flex items-center gap-3">
-                <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-400/40 bg-emerald-400/15 text-emerald-300">
-                  <SlidersHorizontal size={20} />
-                </span>
-                <div>
-                  <h2 className="text-base font-extrabold text-white">Authorize Campus Vehicle</h2>
-                  <p className="text-xs text-slate-300">Add plate number to instant gate whitelist</p>
+          <div className="uoc-fade-in grid gap-5 lg:grid-cols-[480px_1fr]">
+            <div className="space-y-5">
+              <section className="neu-card rounded-3xl p-7">
+                <div className="flex items-center gap-3.5">
+                  <span className="flex h-13 w-13 items-center justify-center rounded-2xl bg-[#14171D] text-[#A3E635]">
+                    <SlidersHorizontal size={22} />
+                  </span>
+                  <div>
+                    <h2 className="text-xl font-black text-[#14171D]">Authorize Vehicle</h2>
+                    <p className="text-base text-[#64748B]">
+                      Register &amp; approve plate directly in PostgreSQL
+                    </p>
+                  </div>
                 </div>
-              </div>
 
-              <form
-                className="mt-6 space-y-4"
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  if (!newPlateInput.trim()) return
-                  addPlateToWhitelist(newPlateInput, newOwnerInput, newRoleInput)
-                  setNewPlateInput('')
-                  setNewOwnerInput('')
-                }}
-              >
-                <div>
-                  <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-300">
-                    License Plate Number
-                  </label>
-                  <input
-                    value={newPlateInput}
-                    onChange={(e) => setNewPlateInput(e.target.value.toUpperCase())}
-                    placeholder="e.g. CAF 3688"
-                    className="mt-2 w-full rounded-xl border border-white/20 bg-slate-950 px-4 py-3 font-mono text-base font-bold text-white outline-none focus:border-cyan-400"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-300">
-                    Owner / Department
-                  </label>
-                  <input
-                    value={newOwnerInput}
-                    onChange={(e) => setNewOwnerInput(e.target.value)}
-                    placeholder="e.g. Dr. Perera — Robotics Lab"
-                    className="mt-2 w-full rounded-xl border border-white/20 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-cyan-400"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-extrabold uppercase tracking-wider text-slate-300">
-                    Pass Category
-                  </label>
-                  <select
-                    value={newRoleInput}
-                    onChange={(e) => setNewRoleInput(e.target.value)}
-                    className="mt-2 w-full rounded-xl border border-white/20 bg-slate-950 px-4 py-3 text-sm font-bold text-white outline-none focus:border-cyan-400"
-                  >
-                    <option>Faculty Staff</option>
-                    <option>Student Pass</option>
-                    <option>Administration</option>
-                    <option>Official Fleet</option>
-                  </select>
-                </div>
-                <button
-                  type="submit"
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-emerald-400 py-3.5 text-sm font-black text-slate-950 shadow-[0_0_24px_rgba(34,211,238,0.4)] transition hover:opacity-95"
+                <form
+                  className="mt-6 space-y-5"
+                  onSubmit={async (e) => {
+                    e.preventDefault()
+                    if (!newPlateInput.trim()) return
+                    await addPlateToWhitelist(newPlateInput, newVehicleTypeInput)
+                    setNewPlateInput('')
+                  }}
                 >
-                  <Plus size={18} /> Add to Authorized Fleet
-                </button>
-              </form>
-            </section>
+                  <div>
+                    <label className="block text-sm font-extrabold uppercase tracking-wider text-[#334155]">
+                      Registration Plate Number
+                    </label>
+                    <input
+                      value={newPlateInput}
+                      onChange={(e) => setNewPlateInput(e.target.value.toUpperCase())}
+                      placeholder="Enter registration number"
+                      className="neu-inset mt-2 w-full rounded-2xl px-4 py-3.5 font-mono text-base font-bold text-[#14171D] outline-none placeholder:text-[#94A3B8] focus:ring-2 focus:ring-[#A3E635]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-extrabold uppercase tracking-wider text-[#334155]">
+                      Vehicle Type
+                    </label>
+                    <select
+                      value={newVehicleTypeInput}
+                      onChange={(e) => setNewVehicleTypeInput(e.target.value)}
+                      className="neu-inset mt-2 w-full rounded-2xl px-4 py-3.5 text-base font-bold text-[#14171D] outline-none focus:ring-2 focus:ring-[#A3E635]"
+                    >
+                      <option value="car">Car</option>
+                      <option value="motorcycle">Motorcycle</option>
+                      <option value="van">Van</option>
+                      <option value="suv">SUV</option>
+                      <option value="bus">Bus</option>
+                      <option value="truck">Truck</option>
+                      <option value="three-wheeler">Three-Wheeler</option>
+                    </select>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={vehicleActionBusy}
+                    className="neu-btn-lime flex w-full items-center justify-center gap-2.5 rounded-2xl py-4 text-lg font-black disabled:opacity-60"
+                  >
+                    <Plus size={20} strokeWidth={2.6} />{' '}
+                    {vehicleActionBusy ? 'Saving...' : 'Register & Authorize Vehicle'}
+                  </button>
+                </form>
+              </section>
 
-            <section className="overflow-hidden rounded-2xl border border-white/15 bg-[#080E1C]">
-              <div className="border-b border-white/15 px-6 py-4">
-                <h2 className="text-base font-extrabold text-white">Authorized Fleet Directory ({whitelist.length})</h2>
-                <p className="text-xs text-slate-300">Registered plates automatically unlock and clear alerts.</p>
-              </div>
-              <div className="divide-y divide-white/10">
-                {whitelist.map((item) => (
-                  <div key={item.plate} className="flex flex-wrap items-center justify-between gap-4 px-6 py-4">
-                    <div className="flex items-center gap-4">
-                      <SriLankanPlate plate={item.plate} size="md" />
-                      <div>
-                        <div className="text-sm font-bold text-white">{item.owner}</div>
-                        <div className="mt-0.5 text-xs font-medium text-slate-300">
-                          {item.role} · Added {item.addedAt}
+              <section className="neu-card-dark rounded-3xl p-7 text-white">
+                <h3 className="text-lg font-black text-white">Edge Stream Endpoint</h3>
+                <p className="mt-1 text-base text-[#94A3B8]">
+                  Default from <code className="font-mono text-[#A3E635]">VITE_EDGE_BASE</code> or{' '}
+                  <code className="font-mono text-[#A3E635]">/edge</code>.
+                </p>
+                <div className="mt-4 flex gap-3">
+                  <input
+                    value={edgeUrlDraft}
+                    onChange={(e) => setEdgeUrlDraft(e.target.value)}
+                    placeholder={DEFAULT_EDGE_BASE}
+                    className="neu-inset-dark flex-1 rounded-2xl px-4 py-3 font-mono text-base text-white outline-none focus:border-[#A3E635]/60"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => saveEdgeEndpoint(edgeUrlDraft)}
+                    className="neu-btn-lime rounded-2xl px-6 py-3 text-base font-black"
+                  >
+                    Apply
+                  </button>
+                </div>
+              </section>
+            </div>
+
+            <div className="space-y-5">
+              {/* PENDING VEHICLE APPROVALS QUEUE (GET /vehicles/pending + PATCH /vehicles/{id}/approval) */}
+              <section className="neu-card overflow-hidden rounded-3xl">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F4FCE3] px-7 py-5">
+                  <div>
+                    <h2 className="text-xl font-black text-[#14171D]">
+                      Pending Vehicle Approvals ({pendingVehicles.length})
+                    </h2>
+                    <p className="mt-1 text-base text-[#4D7C0F]">
+                      Approve or reject incoming student &amp; staff vehicle registrations.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={loadFleetData}
+                    className="neu-btn inline-flex items-center gap-2 rounded-2xl px-4 py-2.5 text-sm font-extrabold text-[#14171D]"
+                  >
+                    <RefreshCw size={16} /> Refresh
+                  </button>
+                </div>
+                <div className="divide-y divide-[#E2E8F0] bg-white">
+                  {pendingVehicles.length === 0 ? (
+                    <div className="p-8 text-center text-base font-semibold text-[#64748B]">
+                      No pending vehicle approval requests.
+                    </div>
+                  ) : (
+                    pendingVehicles.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex flex-wrap items-center justify-between gap-4 px-7 py-5 hover:bg-[#F4FCE3]/60"
+                      >
+                        <div className="flex items-center gap-4">
+                          <SriLankanPlate plate={item.registration_number} size="md" />
+                          <div>
+                            <div className="text-lg font-bold capitalize text-[#14171D]">
+                              {item.vehicle_type}
+                            </div>
+                            <div className="mt-0.5 font-mono text-sm font-semibold text-[#64748B]">
+                              Vehicle ID #{item.id} · Pending Review
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2.5">
+                          <button
+                            disabled={vehicleActionBusy}
+                            onClick={() =>
+                              handleVehicleApproval(
+                                item.id,
+                                item.registration_number,
+                                'approved'
+                              )
+                            }
+                            className="neu-btn-lime inline-flex items-center gap-1.5 rounded-2xl px-4 py-2.5 text-base font-black disabled:opacity-60"
+                          >
+                            <Check size={17} /> Approve
+                          </button>
+                          <button
+                            disabled={vehicleActionBusy}
+                            onClick={() =>
+                              handleVehicleApproval(
+                                item.id,
+                                item.registration_number,
+                                'rejected'
+                              )
+                            }
+                            className="neu-btn-dark inline-flex items-center gap-1.5 rounded-2xl px-4 py-2.5 text-base font-bold disabled:opacity-60"
+                          >
+                            <X size={17} className="text-[#A3E635]" /> Reject
+                          </button>
                         </div>
                       </div>
+                    ))
+                  )}
+                </div>
+              </section>
+
+              {/* REGISTERED FLEET DIRECTORY (GET /vehicles) */}
+              <section className="neu-card overflow-hidden rounded-3xl">
+                <div className="border-b border-[#E2E8F0] bg-white px-7 py-5">
+                  <h2 className="text-xl font-black text-[#14171D]">
+                    Registered Fleet Directory ({backendVehicles.length})
+                  </h2>
+                  <p className="mt-1 text-base text-[#64748B]">
+                    Live PostgreSQL vehicles table — approved vehicles are automatically authorized
+                    at gates.
+                  </p>
+                </div>
+                <div className="divide-y divide-[#E2E8F0] bg-white">
+                  {backendVehicles.length === 0 ? (
+                    <div className="p-14 text-center text-lg text-[#64748B]">
+                      No vehicles registered in database yet.
                     </div>
-                    <button
-                      onClick={() => removePlateFromWhitelist(item.plate)}
-                      className="inline-flex items-center gap-2 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3.5 py-2 text-xs font-extrabold text-rose-200 hover:bg-rose-500/25"
-                    >
-                      <Trash2 size={15} /> Remove
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </section>
+                  ) : (
+                    backendVehicles.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex flex-wrap items-center justify-between gap-4 px-7 py-5 hover:bg-[#F4FCE3]/60"
+                      >
+                        <div className="flex items-center gap-4">
+                          <SriLankanPlate plate={item.registration_number} size="md" />
+                          <div>
+                            <div className="text-lg font-bold capitalize text-[#14171D]">
+                              {item.vehicle_type}
+                            </div>
+                            <div className="mt-0.5 font-mono text-sm font-semibold text-[#64748B]">
+                              Database ID #{item.id}
+                            </div>
+                          </div>
+                        </div>
+                        <StatusPill
+                          tone={
+                            item.approval_status === 'approved'
+                              ? 'lime'
+                              : item.approval_status === 'pending'
+                                ? 'gray'
+                                : 'dark'
+                          }
+                        >
+                          {item.approval_status}
+                        </StatusPill>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
           </div>
         )}
 
-        <footer className="flex flex-col justify-between gap-2 border-t border-white/10 pt-4 text-xs font-medium text-slate-400 sm:flex-row">
-          <span>SmartVehicle Vision Pro · Connected to {API_BASE}</span>
-          <span className="flex items-center gap-2 font-mono text-emerald-300">
-            <Wifi size={14} /> Real-Time Edge Telemetry Active
+        <footer className="flex flex-col justify-between gap-2 border-t border-[#CBD5E1] pt-4 text-base font-semibold text-[#64748B] sm:flex-row">
+          <span>
+            {INSTITUTION_NAME_SI} · {INSTITUTION_NAME} · API {DEFAULT_API_BASE} · Edge {edgeBaseUrl}
+          </span>
+          <span className="flex items-center gap-2 font-mono font-extrabold text-[#365314]">
+            <Wifi size={17} className="text-[#65A30D]" /> {currentUser.email}
           </span>
         </footer>
       </main>
 
+      {/* ==================== VEHICLES INSIDE CAMPUS MODAL (GET /occupancy) ==================== */}
+      {showOccupancyModal && (
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-[#14171D]/65 p-4 backdrop-blur-md"
+          onClick={() => setShowOccupancyModal(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="neu-card w-full max-w-2xl overflow-hidden rounded-3xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between bg-[#171A21] px-7 py-5 text-white">
+              <div className="flex items-center gap-3">
+                <Building2 size={23} className="text-[#A3E635]" />
+                <h3 className="text-lg font-black">
+                  Vehicles Currently Inside Campus ({occupancyData?.vehicles_inside ?? 0})
+                </h3>
+              </div>
+              <button
+                onClick={() => setShowOccupancyModal(false)}
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 text-white transition hover:bg-[#A3E635] hover:text-[#14171D]"
+              >
+                <X size={21} />
+              </button>
+            </div>
+
+            <div className="max-h-[70vh] overflow-y-auto bg-white p-6">
+              {!occupancyData || occupancyData.vehicles.length === 0 ? (
+                <div className="p-10 text-center text-lg font-semibold text-[#64748B]">
+                  No vehicles are currently inside campus.
+                </div>
+              ) : (
+                <div className="divide-y divide-[#E2E8F0]">
+                  {occupancyData.vehicles.map((v) => {
+                    const { time } = formatEdgeTimes(v.last_event_time)
+                    return (
+                      <div
+                        key={v.registration_number}
+                        className="flex flex-wrap items-center justify-between gap-4 py-4"
+                      >
+                        <div className="flex items-center gap-4">
+                          <SriLankanPlate plate={v.registration_number} size="sm" />
+                          <div>
+                            <div className="text-base font-bold capitalize text-[#14171D]">
+                              {v.vehicle_type}
+                            </div>
+                            <div className="font-mono text-sm text-[#64748B]">Entered: {time}</div>
+                          </div>
+                        </div>
+                        <StatusPill tone={v.authorized ? 'lime' : 'dark'}>
+                          {v.authorized ? 'Authorized' : 'Unauthorized'}
+                        </StatusPill>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ==================== VEHICLE INSPECTION MODAL ==================== */}
       {inspectedEvent && (
         <div
-          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-[#14171D]/65 p-4 backdrop-blur-md"
           onClick={() => setInspectedEvent(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-w-lg overflow-hidden rounded-2xl border border-white/20 bg-[#090F1E] shadow-2xl"
+            className="neu-card w-full max-w-2xl overflow-hidden rounded-3xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-white/15 bg-slate-950 px-6 py-4">
-              <div className="flex items-center gap-2.5">
-                <CarFront size={20} className="text-cyan-400" />
-                <h3 className="text-base font-extrabold text-white">Capture Inspection · {inspectedEvent.id}</h3>
+            <div className="flex items-center justify-between bg-[#171A21] px-7 py-5 text-white">
+              <div className="flex items-center gap-3">
+                <CarFront size={23} className="text-[#A3E635]" />
+                <h3 className="text-lg font-black">
+                  Gate Capture Inspection · #{inspectedEvent.id}
+                </h3>
               </div>
-              <button onClick={() => setInspectedEvent(null)} className="text-slate-300 hover:text-white">
-                <X size={20} />
+              <button
+                onClick={() => setInspectedEvent(null)}
+                className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 text-white transition hover:bg-[#A3E635] hover:text-[#14171D]"
+              >
+                <X size={21} />
               </button>
             </div>
 
-            <div className="space-y-5 p-6">
-              <div className="flex flex-col items-center justify-center gap-4 rounded-2xl border border-white/15 bg-black/70 p-6">
-                <PlateThumbnail src={inspectedEvent.crop_image} alt={inspectedEvent.plate} size="lg" />
+            <div className="space-y-6 bg-white p-7">
+              <div className="neu-inset flex flex-col items-center justify-center gap-5 rounded-2xl p-6">
+                <PlateThumbnail
+                  src={inspectedEvent.crop_image}
+                  alt={inspectedEvent.plate}
+                  size="xl"
+                />
                 <SriLankanPlate plate={inspectedEvent.plate} size="lg" />
               </div>
 
-              <div className="grid grid-cols-2 gap-3 text-sm">
-                <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
-                  <span className="text-xs font-bold text-slate-400">Direction</span>
-                  <div className="mt-1 font-extrabold text-white">{inspectedEvent.direction}</div>
-                </div>
-                <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
-                  <span className="text-xs font-bold text-slate-400">Capture Time</span>
-                  <div className="mt-1 font-mono font-extrabold text-white">{inspectedEvent.time}</div>
-                </div>
-                <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
-                  <span className="text-xs font-bold text-slate-400">Camera / Edge</span>
-                  <div className="mt-1 font-mono font-extrabold text-white">
-                    {inspectedEvent.camera} ({inspectedEvent.device})
+              <div className="grid grid-cols-2 gap-4 text-base">
+                <div className="neu-inset rounded-2xl p-4">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#64748B]">
+                    Direction
+                  </span>
+                  <div className="mt-1 text-lg font-black text-[#14171D]">
+                    {inspectedEvent.direction}
                   </div>
                 </div>
-                <div className="rounded-xl border border-white/10 bg-slate-900 p-3.5">
-                  <span className="text-xs font-bold text-slate-400">OCR Confidence</span>
-                  <div className="mt-1 font-mono font-extrabold text-cyan-300">
+                <div className="neu-inset rounded-2xl p-4">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#64748B]">
+                    Timestamp
+                  </span>
+                  <div className="mt-1 font-mono text-base font-bold text-[#14171D]">
+                    {inspectedEvent.time}
+                  </div>
+                </div>
+                <div className="neu-inset rounded-2xl p-4">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#64748B]">
+                    Camera Gate
+                  </span>
+                  <div className="mt-1 font-mono text-base font-bold text-[#14171D]">
+                    {inspectedEvent.camera}
+                  </div>
+                </div>
+                <div className="neu-card-mint rounded-2xl p-4">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#3F6212]">
+                    OCR Confidence
+                  </span>
+                  <div className="mt-1 font-mono text-lg font-black text-[#14171D]">
                     {inspectedEvent.confidence !== undefined
                       ? `${inspectedEvent.confidence.toFixed(1)}%`
-                      : 'Not available'}
+                      : 'DB Sync'}
                   </div>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/15 pt-4">
-                <StatusPill tone={inspectedEvent.registration === 'Registered' ? 'green' : 'red'}>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-5">
+                <StatusPill
+                  tone={inspectedEvent.registration === 'Registered' ? 'lime' : 'dark'}
+                >
                   {inspectedEvent.registration}
                 </StatusPill>
-                <div className="flex gap-2.5">
+                <div className="flex gap-3">
                   {inspectedEvent.registration !== 'Registered' && (
                     <button
-                      onClick={() => {
-                        addPlateToWhitelist(inspectedEvent.plate, 'Authorized via Inspection', 'Campus Pass')
+                      disabled={vehicleActionBusy}
+                      onClick={async () => {
+                        await addPlateToWhitelist(inspectedEvent.plate, 'car')
                         setInspectedEvent(null)
                       }}
-                      className="inline-flex items-center gap-2 rounded-xl bg-emerald-400 px-4 py-2.5 text-xs font-black text-slate-950 hover:bg-emerald-300"
+                      className="neu-btn-lime inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-base font-black disabled:opacity-60"
                     >
-                      <Check size={16} /> Authorize Plate
+                      <Check size={18} /> Authorize Plate
                     </button>
                   )}
                   <button
                     onClick={() => setInspectedEvent(null)}
-                    className="rounded-xl border border-white/20 px-4 py-2.5 text-xs font-bold text-white hover:bg-white/10"
+                    className="neu-btn-dark rounded-2xl px-5 py-3 text-base font-extrabold"
                   >
                     Close
                   </button>
@@ -1843,70 +2817,75 @@ export default function App() {
       {/* ==================== ALERT REVIEW MODAL ==================== */}
       {selectedAlert && (
         <div
-          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-[#14171D]/65 p-4 backdrop-blur-md"
           onClick={() => setSelectedAlert(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-w-md rounded-2xl border border-white/20 bg-[#090F1E] p-6 shadow-2xl"
+            className="neu-card w-full max-w-lg rounded-3xl p-7"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between">
-              <span className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-400/40 bg-rose-500/20 text-rose-300">
-                <ShieldAlert size={24} />
+              <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#14171D] text-[#A3E635] shadow-md">
+                <ShieldAlert size={26} />
               </span>
-              <button onClick={() => setSelectedAlert(null)} className="text-slate-400 hover:text-white">
-                <X size={20} />
+              <button
+                onClick={() => setSelectedAlert(null)}
+                className="neu-btn flex h-10 w-10 items-center justify-center rounded-xl text-[#14171D]"
+              >
+                <X size={21} />
               </button>
             </div>
-            <h3 className="mt-4 text-lg font-extrabold text-white">{selectedAlert.title}</h3>
-            <div className="mt-3">
+            <h3 className="mt-5 text-xl font-black text-[#14171D]">{selectedAlert.title}</h3>
+            <div className="mt-4">
               <SriLankanPlate plate={selectedAlert.plate} size="md" />
             </div>
-            <p className="mt-3 text-sm text-slate-300">{selectedAlert.description}</p>
-            <div className="mt-4 space-y-2.5 rounded-xl border border-white/10 bg-slate-950 p-4 text-xs">
+            <p className="mt-4 text-base font-medium text-[#334155]">
+              {selectedAlert.description}
+            </p>
+            <div className="neu-inset mt-5 space-y-2.5 rounded-2xl p-5 text-base">
               <div className="flex justify-between">
-                <span className="text-slate-400">Alert ID</span>
-                <span className="font-mono font-bold text-white">{selectedAlert.id}</span>
+                <span className="text-[#64748B]">Alert ID</span>
+                <span className="font-mono font-bold text-[#14171D]">#{selectedAlert.id}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Reported Time</span>
-                <span className="font-mono font-bold text-white">{selectedAlert.time}</span>
+                <span className="text-[#64748B]">Reported Time</span>
+                <span className="font-mono font-bold text-[#14171D]">{selectedAlert.time}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Status</span>
-                <span className="font-bold text-amber-300">{selectedAlert.status}</span>
+                <span className="text-[#64748B]">Status</span>
+                <span className="font-extrabold text-[#4D7C0F]">{selectedAlert.status}</span>
               </div>
             </div>
-            <div className="mt-6 flex flex-wrap justify-end gap-2.5">
+            <div className="mt-6 flex justify-end gap-3">
               <button
                 onClick={() => updateAlert(selectedAlert.id, 'Resolved')}
-                className="inline-flex items-center gap-2 rounded-xl border border-white/20 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-white/10"
+                className="neu-btn-dark inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-base font-extrabold"
               >
-                <CheckCircle2 size={16} /> Resolve
+                <CheckCircle2 size={18} className="text-[#A3E635]" /> Resolve
               </button>
               <button
                 onClick={() => updateAlert(selectedAlert.id, 'Acknowledged')}
-                className="inline-flex items-center gap-2 rounded-xl bg-cyan-400 px-4 py-2.5 text-xs font-black text-slate-950 hover:bg-cyan-300"
+                className="neu-btn-lime inline-flex items-center gap-2 rounded-2xl px-5 py-3 text-base font-black"
               >
-                <Check size={16} /> Acknowledge
+                <Check size={18} /> Acknowledge
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* TOAST NOTIFICATION */}
+      {/* TOAST */}
       {toast && (
         <div
           role="status"
-          className="fixed bottom-6 right-6 z-[85] flex max-w-md items-center gap-3 rounded-2xl border border-cyan-400/40 bg-[#091020] px-5 py-3.5 text-sm font-bold text-white shadow-[0_12px_35px_rgba(0,0,0,0.7)]"
+          className="neu-card-dark fixed bottom-6 right-6 z-[85] flex max-w-md items-center gap-3.5 rounded-2xl border border-[#A3E635]/60 px-6 py-4 text-base font-bold text-white"
         >
-          <CheckCircle2 size={20} className="shrink-0 text-emerald-400" />
+          <CheckCircle2 size={22} className="shrink-0 text-[#A3E635]" />
           <span>{toast}</span>
-          <button onClick={() => setToast('')} className="ml-2 text-slate-400 hover:text-white">
-            <X size={16} />
+          <button onClick={() => setToast('')} className="ml-2 text-[#94A3B8] hover:text-white">
+            <X size={20} />
           </button>
         </div>
       )}

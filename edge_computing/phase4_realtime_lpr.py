@@ -38,7 +38,7 @@ except ImportError:
 # CONFIGURATION & SRI LANKAN DMT CONSTANTS (EXACT PHASE 2.1 + PHASE 3.3)
 # ==============================================================================
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_SOURCE = r"C:\Users\kavee\Downloads\numberplate_video_1\2026_11_02_16_43_IMG_0146.MOV"
+DEFAULT_SOURCE = r"C:\Users\kavee\Downloads\numberplate_video_1\2026_11_02_07_58_IMG_0132.MOV"
 DEFAULT_VEHICLE_MODEL = "yolo11n.pt"
 DEFAULT_PLATE_MODEL = "finetune_steep_angle_final/weights/best.pt"
 DEFAULT_TRACKER_CFG = "bytetrack_vehicle.yaml"

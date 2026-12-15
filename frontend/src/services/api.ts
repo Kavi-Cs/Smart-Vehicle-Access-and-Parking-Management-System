@@ -1,59 +1,134 @@
-const API_BASE_URL = 'http://localhost:8000'
+import { APP_CONFIG } from '../config'
+
+const API_BASE_URL = APP_CONFIG.apiBaseUrl
+const TOKEN_STORAGE_KEY = 'access_token'
+const DEFAULT_TIMEOUT_MS = 10000
 
 // Store the authentication token after login
 export function saveToken(token: string) {
-  localStorage.setItem('access_token', token)
+  localStorage.setItem(TOKEN_STORAGE_KEY, token)
 }
 
 // Remove the token when logging out
 export function clearToken() {
-  localStorage.removeItem('access_token')
+  localStorage.removeItem(TOKEN_STORAGE_KEY)
 }
 
 // Get the saved authentication token
 export function getToken() {
-  return localStorage.getItem('access_token')
+  return localStorage.getItem(TOKEN_STORAGE_KEY)
+}
+
+// Safely parse JSON without crashing on empty or non-JSON gateway errors
+async function parseJsonSafe(response: Response) {
+  const text = await response.text()
+  if (!text) return {}
+  try {
+    return JSON.parse(text)
+  } catch {
+    return { detail: text }
+  }
+}
+
+// Shared authenticated/public request wrapper with timeout & 401 handling
+async function apiRequest(
+  path: string,
+  options: RequestInit & { auth?: boolean; timeoutMs?: number; fallbackError?: string } = {}
+) {
+  const {
+    auth = true,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    fallbackError = 'Request failed',
+    headers: customHeaders,
+    ...fetchOptions
+  } = options
+
+  const headers: Record<string, string> = {
+    ...(customHeaders as Record<string, string>),
+  }
+
+  if (auth) {
+    const token = getToken()
+    if (!token) {
+      throw new Error('Please log in first')
+    }
+    headers.Authorization = `Bearer ${token}`
+  }
+
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+
+  try {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      ...fetchOptions,
+      headers,
+      signal: controller.signal,
+    })
+
+    const data = await parseJsonSafe(response)
+
+    if (!response.ok) {
+      if (response.status === 401 && auth) {
+        clearToken()
+      }
+      const message =
+        typeof data?.detail === 'string'
+          ? data.detail
+          : Array.isArray(data?.detail)
+            ? data.detail.map((item: { msg?: string }) => item?.msg).filter(Boolean).join(', ')
+            : fallbackError
+      throw new Error(message || fallbackError)
+    }
+
+    return data
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error('Server request timed out. Please check backend connectivity.')
+    }
+    throw error
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+// Public backend health check (GET /)
+export async function checkBackendHealth(timeoutMs = 3500): Promise<{
+  online: boolean
+  latencyMs: number | null
+}> {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  const startedAt = performance.now()
+
+  try {
+    const response = await fetch(`${API_BASE_URL}/`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    const latencyMs = Math.round(performance.now() - startedAt)
+    return { online: response.ok, latencyMs }
+  } catch {
+    return { online: false, latencyMs: null }
+  } finally {
+    window.clearTimeout(timer)
+  }
 }
 
 // Login to the backend
 export async function login(email: string, password: string) {
-  const response = await fetch(`${API_BASE_URL}/auth/login`, {
+  const data = await apiRequest('/auth/login', {
     method: 'POST',
+    auth: false,
     headers: {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ email, password }),
+    fallbackError: 'Login failed',
   })
 
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Login failed')
-  }
-
-  saveToken(data.access_token)
-
-  return data
-}
-
-// Get vehicle occupancy from the backend
-export async function getOccupancy() {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(`${API_BASE_URL}/occupancy`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  })
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to retrieve occupancy')
+  if (data?.access_token) {
+    saveToken(data.access_token)
   }
 
   return data
@@ -61,48 +136,23 @@ export async function getOccupancy() {
 
 // Get the currently logged-in user's profile
 export async function getCurrentUser() {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(`${API_BASE_URL}/auth/me`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  return apiRequest('/auth/me', {
+    fallbackError: 'Failed to retrieve user profile',
   })
+}
 
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to retrieve user profile')
-  }
-
-  return data
+// Get vehicle occupancy from the backend
+export async function getOccupancy() {
+  return apiRequest('/occupancy', {
+    fallbackError: 'Failed to retrieve occupancy',
+  })
 }
 
 // Get security alerts from the backend
 export async function getSecurityAlerts() {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(`${API_BASE_URL}/security-alerts`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  return apiRequest('/security-alerts', {
+    fallbackError: 'Failed to retrieve security alerts',
   })
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to retrieve security alerts')
-  }
-
-  return data
 }
 
 // Update a security alert's status in the backend
@@ -110,173 +160,83 @@ export async function updateSecurityAlert(
   alertId: number,
   status: 'acknowledged' | 'resolved'
 ) {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(`${API_BASE_URL}/security-alerts/${alertId}`, {
+  return apiRequest(`/security-alerts/${alertId}`, {
     method: 'PATCH',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({ status }),
+    fallbackError: 'Failed to update security alert',
   })
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to update security alert')
-  }
-
-  return data
 }
 
 // Get vehicle entry and exit events from the backend
 export async function getVehicleEvents() {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(`${API_BASE_URL}/vehicle-events`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  return apiRequest('/vehicle-events', {
+    fallbackError: 'Failed to retrieve vehicle events',
   })
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to retrieve vehicle events')
-  }
-
-  return data
 }
 
 // Get the movement history of a specific vehicle
 export async function getVehicleHistory(registrationNumber: string) {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(
-    `${API_BASE_URL}/vehicle-history/${encodeURIComponent(registrationNumber)}`,
+  return apiRequest(
+    `/vehicle-history/${encodeURIComponent(registrationNumber.trim().toUpperCase())}`,
     {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
+      fallbackError: 'Failed to retrieve vehicle history',
     }
   )
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to retrieve vehicle history')
-  }
-
-  return data
 }
 
+// List all registered vehicles (Admin)
 export async function getVehicles() {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(`${API_BASE_URL}/vehicles`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  return apiRequest('/vehicles', {
+    fallbackError: 'Failed to retrieve vehicles',
   })
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to retrieve vehicles')
-  }
-
-  return data
 }
 
+// Register a new vehicle in the backend
+export async function registerVehicle(
+  registrationNumber: string,
+  vehicleType: string
+) {
+  return apiRequest('/vehicles', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      registration_number: registrationNumber.trim().toUpperCase(),
+      vehicle_type: vehicleType.trim().toLowerCase(),
+    }),
+    fallbackError: 'Failed to register vehicle',
+  })
+}
+
+// List pending vehicle registrations (Admin)
 export async function getPendingVehicles() {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(`${API_BASE_URL}/vehicles/pending`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  return apiRequest('/vehicles/pending', {
+    fallbackError: 'Failed to retrieve pending vehicles',
   })
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to retrieve pending vehicles')
-  }
-
-  return data
 }
 
+// Approve or reject a pending vehicle registration (Admin)
 export async function updateVehicleApproval(
   vehicleId: number,
   status: 'approved' | 'rejected'
 ) {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(
-    `${API_BASE_URL}/vehicles/${vehicleId}/approval`,
-    {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ approval_status: status }),
-    }
-  )
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to update vehicle approval')
-  }
-
-  return data
+  return apiRequest(`/vehicles/${vehicleId}/approval`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ approval_status: status }),
+    fallbackError: 'Failed to update vehicle approval',
+  })
 }
 
 // Get dashboard statistics from the backend
 export async function getDashboardStats() {
-  const token = getToken()
-
-  if (!token) {
-    throw new Error('Please log in first')
-  }
-
-  const response = await fetch(`${API_BASE_URL}/dashboard/stats`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  return apiRequest('/dashboard/stats', {
+    fallbackError: 'Failed to retrieve dashboard statistics',
   })
-
-  const data = await response.json()
-
-  if (!response.ok) {
-    throw new Error(data.detail || 'Failed to retrieve dashboard statistics')
-  }
-
-  return data
 }
